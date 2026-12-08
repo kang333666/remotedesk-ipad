@@ -1,7 +1,7 @@
 name: remotedesk_viewer
 description: RemoteDesk Glacier-Silk 60FPS Remote Desktop Viewer
 publish_to: 'none'
-version: 4.2.6+426
+version: 4.2.7+427
 
 environment:
   sdk: ^3.5.0

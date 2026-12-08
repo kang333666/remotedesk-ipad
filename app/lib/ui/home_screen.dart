@@ -102,22 +102,54 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<(String, Map)> _readPublicRelease() async {
-    final request = await _httpClient
-        .getUrl(Uri.parse('$_releaseRoot/latest/download/release.json'))
-        .timeout(const Duration(seconds: 8));
-    final response = await request.close().timeout(const Duration(seconds: 8));
-    final body = await utf8.decoder.bind(response).join()
-        .timeout(const Duration(seconds: 8));
-    if (response.statusCode != 200) throw const FormatException('正式发布暂不可用');
-    final decoded = jsonDecode(body);
-    final version = decoded['version'];
-    final files = decoded['files'];
-    if (version is! String || !RegExp(r'^\d+\.\d+\.\d+$').hasMatch(version) || files is! Map ||
-        ['RemoteDesk-Setup.exe', 'RemoteDesk.apk', 'RemoteDesk.ipa'].any((name) =>
-            !RegExp(r'^[a-f0-9]{64}$').hasMatch(files[name]?.toString() ?? ''))) {
-      throw const FormatException('发布清单无效');
+    const timeout = Duration(seconds: 8);
+    final client = HttpClient()..connectionTimeout = timeout;
+    Future<Map> readJson(String url) async {
+      final request = await client.getUrl(Uri.parse(url)).timeout(timeout);
+      final response = await request.close().timeout(timeout);
+      if (response.statusCode != HttpStatus.ok) {
+        await response.drain<void>().timeout(timeout);
+        throw const FormatException('正式发布暂不可用');
+      }
+      final decoded = jsonDecode(await utf8.decoder.bind(response).join().timeout(timeout));
+      if (decoded is! Map) throw const FormatException('发布清单无效');
+      return decoded;
     }
-    return (version, files);
+
+    (String, Map) checkedRelease(Object? version, Object? files) {
+      if (version is! String || !RegExp(r'^\d+\.\d+\.\d+$').hasMatch(version) || files is! Map ||
+          ['RemoteDesk-Setup.exe', 'RemoteDesk.apk', 'RemoteDesk.ipa'].any((name) =>
+              !RegExp(r'^[a-f0-9]{64}$').hasMatch(files[name]?.toString() ?? ''))) {
+        throw const FormatException('发布清单无效');
+      }
+      return (version, files);
+    }
+
+    try {
+      try {
+        final manifest = await readJson('$_releaseRoot/latest/download/release.json');
+        return checkedRelease(manifest['version'], manifest['files']);
+      } on Exception {
+        final release = await readJson('https://api.github.com/repos/kang333666/remotedesk-ipad/releases/latest');
+        final tag = release['tag_name'];
+        final assets = release['assets'];
+        if (release['draft'] != false || release['prerelease'] != false ||
+            tag is! String || !tag.startsWith('v') || assets is! List) {
+          throw const FormatException('正式发布暂不可用');
+        }
+        final files = <String, String>{};
+        for (final asset in assets.whereType<Map>()) {
+          final name = asset['name'];
+          final digest = asset['digest'];
+          if (asset['state'] == 'uploaded' && name is String && digest is String && digest.startsWith('sha256:')) {
+            files[name] = digest.substring(7);
+          }
+        }
+        return checkedRelease(tag.substring(1), files);
+      }
+    } finally {
+      client.close(force: true);
+    }
   }
 
   Future<void> _checkPublicRelease() async {
