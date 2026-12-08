@@ -16,8 +16,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ipad-${{ github.ref }}
-  cancel-in-progress: true
+  group: ipad-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   unsigned-ipa:

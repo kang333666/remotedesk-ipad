@@ -62,6 +62,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final Map<String, _PeerLiveStatus> _peerStatuses = {};
   final Map<String, double> _hubSeenTs = {};
   String _remoteLatestVer = '';
+  DateTime? _lastReleaseCheck;
+  static const _releaseRoot = 'https://github.com/kang333666/remotedesk-ipad/releases';
   bool _otaDownloading = false;
   double _otaProgress = 0.0;
   String _otaStatusText = '';
@@ -87,7 +89,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         appVer: RemoteSessionController.installedAppVersion,
       ));
     }
-    unawaited(_checkPublicOtaOnGate());
+    unawaited(_checkPublicRelease());
     if (mounted) {
       setState(() {
         if (_remoteLatestVer.isNotEmpty &&
@@ -99,40 +101,37 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _checkPublicOtaOnGate() async {
-    final hosts = <String>{
-      if (store.serverHost.trim().isNotEmpty) store.serverHost.trim(),
-      ...store.knownClusterHosts,
-      for (final c in store.computers)
-        if (c.serverHost.trim().isNotEmpty) c.serverHost.trim(),
-    };
-    var highestVer = '';
-    for (final h in hosts) {
-      final authority = RemoteDeskAppStore.parseGateAuthority(h);
-      if (authority.isEmpty) continue;
-      try {
-        final uri = Uri.http(authority, '/api/public/apk-ota');
-        final req = await _httpClient.getUrl(uri).timeout(const Duration(milliseconds: 1200));
-        final resp = await req.close().timeout(const Duration(milliseconds: 1200));
-        if (resp.statusCode == 200) {
-          final body = await utf8.decoder.bind(resp).join().timeout(const Duration(milliseconds: 1000));
-          final map = jsonDecode(body);
-          if (map is Map && map['ok'] == true) {
-            final ver = map['latest_version']?.toString() ?? '';
-            if (ver.isNotEmpty &&
-                (highestVer.isEmpty || RemoteSessionController.isNewerVersion(ver, highestVer))) {
-              highestVer = ver;
-            }
-          }
-        }
-      } catch (_) {}
+  Future<(String, Map)> _readPublicRelease() async {
+    final request = await _httpClient
+        .getUrl(Uri.parse('$_releaseRoot/latest/download/release.json'))
+        .timeout(const Duration(seconds: 8));
+    final response = await request.close().timeout(const Duration(seconds: 8));
+    final body = await utf8.decoder.bind(response).join()
+        .timeout(const Duration(seconds: 8));
+    if (response.statusCode != 200) throw const FormatException('正式发布暂不可用');
+    final decoded = jsonDecode(body);
+    final version = decoded['version'];
+    final files = decoded['files'];
+    if (version is! String || !RegExp(r'^\d+\.\d+\.\d+$').hasMatch(version) || files is! Map ||
+        ['RemoteDesk-Setup.exe', 'RemoteDesk.apk', 'RemoteDesk.ipa'].any((name) =>
+            !RegExp(r'^[a-f0-9]{64}$').hasMatch(files[name]?.toString() ?? ''))) {
+      throw const FormatException('发布清单无效');
     }
-    if (highestVer.isNotEmpty && mounted) {
-      final nextBanner = RemoteSessionController.isNewerVersion(highestVer) ? highestVer : '';
-      if (_remoteLatestVer != nextBanner) {
-        setState(() => _remoteLatestVer = nextBanner);
+    return (version, files);
+  }
+
+  Future<void> _checkPublicRelease() async {
+    final now = DateTime.now();
+    if (_lastReleaseCheck != null &&
+        now.difference(_lastReleaseCheck!) < const Duration(minutes: 3)) return;
+    _lastReleaseCheck = now;
+    try {
+      final (version, _) = await _readPublicRelease();
+      final next = RemoteSessionController.isNewerVersion(version) ? version : '';
+      if (mounted && next != _remoteLatestVer) {
+        setState(() => _remoteLatestVer = next);
       }
-    }
+    } catch (_) {}
   }
 
   @override
@@ -286,7 +285,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _refreshAllPeerStatuses() async {
     if (_isPolling) return;
     if (!store.isMobileAuthorized) {
-      unawaited(_checkPublicOtaOnGate());
+      unawaited(_checkPublicRelease());
       return;
     }
     _authPollTick++;
@@ -295,10 +294,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         appVer: RemoteSessionController.installedAppVersion,
       );
       if (!stillOk) return;
-      unawaited(_checkPublicOtaOnGate());
+      unawaited(_checkPublicRelease());
     }
     if (!store.hasServerConfigured || store.computers.isEmpty) {
-      unawaited(_checkPublicOtaOnGate());
+      unawaited(_checkPublicRelease());
       return;
     }
     _isPolling = true;
@@ -309,17 +308,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         peers.map((p) => _fetchSinglePeerStatus(p)),
       );
       var changed = false;
-      var bestRemoteVer = '';
       for (var i = 0; i < peers.length; i++) {
         final id = peers[i].id;
         final st = results[i];
         if (st != null) {
           final prev = _peerStatuses[id];
-          if (st.latestVersion.isNotEmpty &&
-              (bestRemoteVer.isEmpty ||
-                  RemoteSessionController.isNewerVersion(st.latestVersion, bestRemoteVer))) {
-            bestRemoteVer = st.latestVersion;
-          }
           if (!_hubSeenTs.containsKey(id) && st.hubLatestTs > 0) {
             // Initialize baseline on first boot or highlight if unread
             _hubSeenTs[id] = 0.0;
@@ -335,19 +328,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             changed = true;
           }
         }
-      }
-      if (bestRemoteVer.isNotEmpty) {
-        final nextBannerVer = RemoteSessionController.isNewerVersion(bestRemoteVer)
-            ? bestRemoteVer
-            : '';
-        if (_remoteLatestVer != nextBannerVer) {
-          _remoteLatestVer = nextBannerVer;
-          changed = true;
-        }
-      } else if (_remoteLatestVer.isNotEmpty &&
-          !RemoteSessionController.isNewerVersion(_remoteLatestVer)) {
-        _remoteLatestVer = '';
-        changed = true;
       }
       if (changed && mounted) {
         setState(() {});
@@ -482,48 +462,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return;
     }
     if (_otaDownloading) return;
-    final candidates = <String>[
-      for (final c in store.computers)
-        if (c.serverHost.trim().isNotEmpty) c.serverHost.trim(),
-      ...store.knownClusterHosts,
-    ];
-    if (candidates.isEmpty) {
-      _toast('未找到可用更新节点');
-      return;
-    }
-
     setState(() {
       _otaDownloading = true;
       _otaProgress = 0.01;
-      _otaStatusText = '正在请求 200M 云端更新通道...';
+      _otaStatusText = '正在检查正式发布...';
     });
 
     HttpClient? dlClient;
     try {
-      String apkUrl = '';
-      String expectedSha = '';
-      for (final h in candidates) {
-        final authority = RemoteDeskAppStore.parseGateAuthority(h);
-        if (authority.isEmpty) continue;
-        try {
-          final uri = Uri.http(authority, '/api/public/apk-ota');
-          final req = await _httpClient.getUrl(uri).timeout(const Duration(seconds: 3));
-          final resp = await req.close().timeout(const Duration(seconds: 3));
-          final body = await utf8.decoder.bind(resp).join().timeout(const Duration(seconds: 3));
-          if (resp.statusCode == 200) {
-            final parsed = jsonDecode(body);
-            final candUrl = (parsed is Map ? parsed['apk_download_url']?.toString() : null) ?? '';
-            if (candUrl.isNotEmpty) {
-              apkUrl = candUrl;
-              expectedSha = (parsed is Map ? parsed['apk_sha256']?.toString() : null)?.trim().toLowerCase() ?? '';
-              break;
-            }
-          }
-        } catch (_) {}
+      final (version, files) = await _readPublicRelease();
+      if (!RemoteSessionController.isNewerVersion(version)) {
+        throw const FormatException('当前已是最新版');
       }
-      if (apkUrl.isEmpty) {
-        throw Exception('云端暂未就绪 APK 安装包');
-      }
+      final apkUrl = '$_releaseRoot/download/v$version/RemoteDesk.apk';
+      final expectedSha = files['RemoteDesk.apk'] as String;
 
       final destPath = await RemoteSessionController.hostChannel
               .invokeMethod<String>('prepareOtaApkPath') ??
@@ -578,15 +530,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         await sink.close();
       }
 
-      if (expectedSha.length == 64) {
-        if (mounted) {
-          setState(() => _otaStatusText = '正在校验安装包完整性 (SHA-256)...');
-        }
-        final digest = await sha256.bind(partFile.openRead()).first;
-        if (digest.toString().toLowerCase() != expectedSha) {
-          await partFile.delete();
-          throw Exception('安装包校验不一致，请重试');
-        }
+      if (mounted) {
+        setState(() => _otaStatusText = '正在校验安装包完整性 (SHA-256)...');
+      }
+      final digest = await sha256.bind(partFile.openRead()).first;
+      if (digest.toString() != expectedSha) {
+        await partFile.delete();
+        throw Exception('安装包校验不一致，请重试');
       }
 
       await partFile.rename(finalFile.path);
@@ -624,41 +574,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _openLatestIpa() async {
-    final hosts = <String>{
-      for (final c in store.computers)
-        if (c.serverHost.trim().isNotEmpty) c.serverHost.trim(),
-      ...store.knownClusterHosts,
-    };
-    for (final host in hosts) {
-      final authority = RemoteDeskAppStore.parseGateAuthority(host);
-      if (authority.isEmpty) continue;
-      try {
-        final req = await _httpClient
-            .getUrl(Uri.http(authority, '/api/public/apk-ota'))
-            .timeout(const Duration(seconds: 3));
-        final resp = await req.close().timeout(const Duration(seconds: 3));
-        final body = await utf8.decoder.bind(resp).join()
-            .timeout(const Duration(seconds: 3));
-        if (resp.statusCode != 200) continue;
-        final data = jsonDecode(body);
-        var url = data is Map ? data['ipa_download_url']?.toString() ?? '' : '';
-        if (url.isEmpty && data is Map) {
-          final version = data['latest_version']?.toString() ?? '';
-          if (RegExp(r'^\d+\.\d+\.\d+$').hasMatch(version) &&
-              RemoteSessionController.isNewerVersion(version, '4.2.4')) {
-            url = 'https://github.com/kang333666/remotedesk-ipad/releases/download/v$version/RemoteDesk.ipa';
-          }
-        }
-        if (url.isEmpty) continue;
-        final opened = await RemoteSessionController.hostChannel
-            .invokeMethod<bool>('openExternalUrl', url) ?? false;
-        if (opened) {
-          _toast('IPA 下载已打开，请通过 SideStore 或 AltStore 更新安装');
-          return;
-        }
-      } catch (_) {}
-    }
-    _toast('云端暂未发布 IPA，请稍后重试');
+    try {
+      final (version, _) = await _readPublicRelease();
+      final opened = await RemoteSessionController.hostChannel.invokeMethod<bool>(
+          'openExternalUrl', '$_releaseRoot/download/v$version/RemoteDesk.ipa');
+      if (opened == true) {
+        _toast('IPA 下载已打开，请通过 SideStore 或 AltStore 更新安装');
+        return;
+      }
+    } catch (_) {}
+    _toast('暂时无法打开 IPA 下载，请稍后重试');
   }
 
   Future<void> _scanQrAndConnect() async {
