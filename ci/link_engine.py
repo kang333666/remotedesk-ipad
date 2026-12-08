@@ -15,7 +15,7 @@ def required_symbols(app: Path) -> list[str]:
         s.startswith('wire_') or re.fullmatch(r'new_\w+_0', s)
         or s in {'init_frb_dart_api_dl', 'store_dart_post_cobject', 'get_dart_object',
                  'drop_dart_object', 'new_dart_opaque', 'free_WireSyncReturn',
-                 'session_get_rgba', 'session_get_rgba_size'}
+                 'session_get_rgba'}
     )})
     if not symbols or 'wire_session_send_mouse' not in symbols:
         raise RuntimeError('Cannot enumerate native FFI entry points')
@@ -23,7 +23,8 @@ def required_symbols(app: Path) -> list[str]:
 
 
 def exported_symbols(path: Path) -> set[str]:
-    output = subprocess.check_output(['xcrun', 'nm', '-gU', str(path)], text=True)
+    output = subprocess.check_output(['xcrun', 'nm', '-gU', str(path)], text=True,
+                                     stderr=subprocess.DEVNULL)
     return {line.split()[-1] for line in output.splitlines() if line.split()}
 
 
@@ -48,7 +49,7 @@ def main() -> None:
     config = app / 'ios/Flutter/RustDesk.generated.xcconfig'
     config.write_text(
         'OTHER_LDFLAGS = $(inherited) -force_load "$(PROJECT_DIR)/Native/liblibrustdesk.a" '
-        + flags + ' ' + force_symbols + '\n'
+        + flags + ' -Wl,-export_dynamic ' + force_symbols + '\n'
         + 'DEAD_CODE_STRIPPING = NO\nSTRIP_INSTALLED_PRODUCT = NO\n', encoding='utf-8')
     print(f'Configured {len(required)} iOS FFI entry points')
 
