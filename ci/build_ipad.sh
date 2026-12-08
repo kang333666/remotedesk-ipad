@@ -7,6 +7,9 @@ app="$repo_root/app"
 test "$(uname -s)" = Darwin || { echo 'This build requires a macOS runner.' >&2; exit 1; }
 test -d "$engine/libs/hbb_common/src" || { echo 'RustDesk submodules are missing.' >&2; exit 1; }
 : "${VCPKG_ROOT:?Set VCPKG_ROOT first}"
+# vcpkg builds both Mac host tools and iOS libraries. A global iOS deployment
+# target makes host-tool executables un-runnable; the Xcode app target sets 15.0.
+unset IPHONEOS_DEPLOYMENT_TARGET
 
 # Keep the generated Rust wire ABI on the same FRB release as the existing client.
 python3 "$repo_root/ci/patch_ios_engine.py" "$engine"

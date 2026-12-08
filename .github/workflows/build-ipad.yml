@@ -25,7 +25,6 @@ jobs:
     timeout-minutes: 180
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
-      IPHONEOS_DEPLOYMENT_TARGET: '15.0'
       VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/.vcpkg-binary-cache,readwrite'
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -65,10 +64,12 @@ jobs:
           workspaces: engine
           key: ipad-engine-1.5.3
       - name: Cache native dependency binaries
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: native-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .vcpkg-binary-cache
-          key: ipad-vcpkg-9e593bb-${{ runner.arch }}-${{ hashFiles('ci/build_ipad.sh') }}
+          key: ipad-native-v2-9e593bb-${{ runner.arch }}-${{ hashFiles('ci/build_ipad.sh', '.github/workflows/build-ipad.yml') }}
+          restore-keys: ipad-native-v2-9e593bb-${{ runner.arch }}-
       - name: Set up vcpkg
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
         with:
@@ -76,6 +77,12 @@ jobs:
           doNotCache: true
       - name: Build engine and unsigned IPA
         run: bash ci/build_ipad.sh
+      - name: Save completed native dependencies
+        if: always() && steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .vcpkg-binary-cache
+          key: ${{ steps.native-cache.outputs.cache-primary-key }}
       - name: Upload IPA and checksums
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
