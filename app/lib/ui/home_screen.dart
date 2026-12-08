@@ -611,7 +611,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       } else if (launchRes == 'need_install_permission') {
         _toast('首次应用内更新请开启「允许来自此来源的应用」，返回后将自动弹出安装框');
       } else {
-        await RemoteSessionController.hostChannel.invokeMethod<bool>('openExternalUrl', apkUrl);
+        throw const FormatException('未能打开 Android 安装界面，请重试');
       }
     } catch (e) {
       if (mounted) {
@@ -620,7 +620,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           _otaProgress = 0.0;
           _otaStatusText = '';
         });
-        _toast('应用内更新下载失败：$e');
+        _toast('应用内更新失败：$e');
       }
     } finally {
       dlClient?.close(force: true);
