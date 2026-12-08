@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+repo_root="$PWD"
+engine="$repo_root/engine"
+app="$repo_root/app"
+test "$(uname -s)" = Darwin || { echo 'This build requires a macOS runner.' >&2; exit 1; }
+test -d "$engine/libs/hbb_common/src" || { echo 'RustDesk submodules are missing.' >&2; exit 1; }
+: "${VCPKG_ROOT:?Set VCPKG_ROOT first}"
+
+# Keep the generated Rust wire ABI on the same FRB release as the existing client.
+python3 "$repo_root/ci/patch_ios_engine.py" "$engine"
+cargo install cargo-expand --version 1.0.95 --locked
+cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --locked
+(
+  cd "$engine/flutter"
+  flutter pub get
+)
+(
+  cd "$engine"
+  flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs \
+    --dart-output ./flutter/lib/generated_bridge.dart \
+    --c-output ./flutter/ios/Runner/bridge_generated.h
+  "$VCPKG_ROOT/vcpkg" install --triplet arm64-ios --x-install-root="$VCPKG_ROOT/installed"
+  cargo rustc --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib \
+    -- --print native-static-libs 2>&1 | tee "$repo_root/native-build.log"
+)
+
+mkdir -p "$app/ios/Native"
+cp "$engine/target/aarch64-apple-ios/release/liblibrustdesk.a" "$app/ios/Native/"
+python3 "$repo_root/ci/link_engine.py" "$app" "$repo_root/native-build.log"
+(
+  cd "$app"
+  flutter pub get
+  flutter build ipa --release --no-codesign
+)
+
+# --no-codesign produces an xcarchive, not an installable IPA. Create the
+# standard Payload layout explicitly, ready for AltStore/SideStore to re-sign.
+runner="$app/build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app"
+test -f "$runner/Runner"
+python3 "$repo_root/ci/link_engine.py" "$app" --verify "$runner/Runner"
+mkdir -p output/Payload
+ditto "$runner" output/Payload/Runner.app
+version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$runner/Info.plist")
+(
+  cd output
+  /usr/bin/zip -qr "RemoteDesk-iPad-${version}-unsigned.ipa" Payload
+  shasum -a 256 *.ipa > SHA256SUMS.txt
+)
+python3 - "$repo_root/output" <<'PY'
+import pathlib, sys, zipfile
+out = pathlib.Path(sys.argv[1])
+ipa = next(out.glob('*.ipa'))
+with zipfile.ZipFile(ipa) as z:
+    assert 'Payload/Runner.app/Info.plist' in z.namelist()
+    assert 'Payload/Runner.app/Runner' in z.namelist()
+print('Unsigned IPA packaged:', ipa.name)
+PY
+# Only release files are uploaded by the workflow.
+cp "$repo_root/INSTALL.txt" output/INSTALL.txt

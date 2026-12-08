@@ -1,0 +1,24 @@
+RemoteDesk iPad 测试版：GitHub Actions 云编译
+
+1. 在本仓库 Actions -> Build RemoteDesk for iPad -> Run workflow。
+2. 构建成功后下载 RemoteDesk-iPad-unsigned，解压得到 .ipa 和 SHA256SUMS.txt。
+3. 用 SideStore / AltStore 以自己的 Apple 账号签名并安装 IPA。
+   无签名 IPA 不能直接在 Safari 点击安装；云编译不需要上传 Apple 密码或证书。
+4. 免费账号的签名有 7 天有效期；SideStore 可自动刷新，但不能保证永久离线免续签。
+5. 允许本地网络和相机权限，输入已有 RDM 手机/平板授权码，再扫描电脑配对码。
+
+最低版本：iPadOS 15，ARM64 真机。首次云构建需编译 RustDesk 引擎，可能较久。
+当前采用共享 BGRA 帧渲染；Android 的专用 GPU 零拷贝实现不适用于 iOS。
+扫码、触控、外接键鼠、文件选择/导出接口已适配，仍需 macOS 构建和 iPad 真机验证。
+粘贴时通过原生引擎发送 iPad 文本剪贴板；iPad 使用普通鼠标指针，暂不锁定相对鼠标。
+升级请从 Actions 下载新版 IPA，继续通过 SideStore / AltStore 更新。
+
+开源依赖与构建参考：
+https://github.com/rustdesk/rustdesk/tree/1.5.3 (AGPL-3.0)
+https://github.com/subosito/flutter-action
+https://docs.github.com/en/actions/concepts/billing-and-usage
+https://sidestore.io/
+https://developer.apple.com/help/account/basics/about-your-developer-account
+
+GitHub 标准 macOS runner 在公开仓库可免费使用；私有仓库受账号免费额度限制。
+先确认账户 Actions 预算设置。导出包仅包含移动端源码，不含机主密钥、Android 签名文件或服务器状态。

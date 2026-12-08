@@ -1,0 +1,27 @@
+name: remotedesk_viewer
+description: RemoteDesk Glacier-Silk 60FPS Remote Desktop Viewer
+publish_to: 'none'
+version: 4.2.3+423
+
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  crypto: ^3.0.3
+  ffi: ^2.1.0
+  flutter_rust_bridge: "1.80.1"
+  uuid: ^3.0.7
+  path_provider: ^2.1.4
+  shared_preferences: ^2.3.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/bg_glacier_silk.jpg

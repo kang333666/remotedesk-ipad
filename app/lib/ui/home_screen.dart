@@ -1,0 +1,1735 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../core/pairing_parser.dart';
+import '../core/peer_store.dart';
+import '../session/remote_session_controller.dart';
+import 'file_transfer_sheet.dart';
+import 'glass_widgets.dart';
+import 'remote_session_screen.dart';
+
+class _PeerLiveStatus {
+  final bool online;
+  final bool inSession;
+  final bool screenLocked;
+  final bool displayOff;
+  final bool lidClosed;
+  final double hubLatestTs;
+  final String latestVersion;
+  final String activeServerHost;
+
+  const _PeerLiveStatus({
+    required this.online,
+    required this.inSession,
+    required this.screenLocked,
+    this.displayOff = false,
+    this.lidClosed = false,
+    this.hubLatestTs = 0.0,
+    this.latestVersion = '',
+    this.activeServerHost = '',
+  });
+}
+
+class HomeScreen extends StatefulWidget {
+  final RemoteDeskAppStore store;
+
+  const HomeScreen({super.key, required this.store});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+  final _manualIdCtl = TextEditingController();
+  final _manualPwCtl = TextEditingController();
+  final _manualNameCtl = TextEditingController();
+  final _mobileCodeCtl = TextEditingController();
+  bool _activatingMobileCode = false;
+  String _localMobileAuthErr = '';
+  int _authPollTick = 0;
+  bool _showManualExpand = false;
+  bool _appResumed = true;
+  bool _isPolling = false;
+  Timer? _statusPollTimer;
+  late final HttpClient _httpClient = HttpClient()
+    ..connectionTimeout = const Duration(milliseconds: 700)
+    ..idleTimeout = const Duration(seconds: 6);
+  final Map<String, _PeerLiveStatus> _peerStatuses = {};
+  final Map<String, double> _hubSeenTs = {};
+  String _remoteLatestVer = '';
+  bool _otaDownloading = false;
+  double _otaProgress = 0.0;
+  String _otaStatusText = '';
+
+  RemoteDeskAppStore get store => widget.store;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_initVersionAndStatuses());
+    _statusPollTimer = Timer.periodic(const Duration(milliseconds: 2500), (_) {
+      if (mounted && _appResumed && (ModalRoute.of(context)?.isCurrent ?? true)) {
+        unawaited(_refreshAllPeerStatuses());
+      }
+    });
+  }
+
+  Future<void> _initVersionAndStatuses() async {
+    await RemoteSessionController.refreshInstalledAppVersion();
+    if (store.isMobileAuthorized) {
+      unawaited(store.verifyMobileAuthorization(
+        appVer: RemoteSessionController.installedAppVersion,
+      ));
+    }
+    unawaited(_checkPublicOtaOnGate());
+    if (mounted) {
+      setState(() {
+        if (_remoteLatestVer.isNotEmpty &&
+            !RemoteSessionController.isNewerVersion(_remoteLatestVer)) {
+          _remoteLatestVer = '';
+        }
+      });
+      await _refreshAllPeerStatuses();
+    }
+  }
+
+  Future<void> _checkPublicOtaOnGate() async {
+    final hosts = <String>{
+      if (store.serverHost.trim().isNotEmpty) store.serverHost.trim(),
+      ...store.knownClusterHosts,
+      for (final c in store.computers)
+        if (c.serverHost.trim().isNotEmpty) c.serverHost.trim(),
+    };
+    var highestVer = '';
+    for (final h in hosts) {
+      final authority = RemoteDeskAppStore.parseGateAuthority(h);
+      if (authority.isEmpty) continue;
+      try {
+        final uri = Uri.http(authority, '/api/public/apk-ota');
+        final req = await _httpClient.getUrl(uri).timeout(const Duration(milliseconds: 1200));
+        final resp = await req.close().timeout(const Duration(milliseconds: 1200));
+        if (resp.statusCode == 200) {
+          final body = await utf8.decoder.bind(resp).join().timeout(const Duration(milliseconds: 1000));
+          final map = jsonDecode(body);
+          if (map is Map && map['ok'] == true) {
+            final ver = map['latest_version']?.toString() ?? '';
+            if (ver.isNotEmpty &&
+                (highestVer.isEmpty || RemoteSessionController.isNewerVersion(ver, highestVer))) {
+              highestVer = ver;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    if (highestVer.isNotEmpty && mounted) {
+      final nextBanner = RemoteSessionController.isNewerVersion(highestVer) ? highestVer : '';
+      if (_remoteLatestVer != nextBanner) {
+        setState(() => _remoteLatestVer = nextBanner);
+      }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _appResumed = state == AppLifecycleState.resumed;
+    if (_appResumed && mounted && (ModalRoute.of(context)?.isCurrent ?? true)) {
+      unawaited(_initVersionAndStatuses());
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _statusPollTimer?.cancel();
+    _httpClient.close(force: true);
+    _manualIdCtl.dispose();
+    _manualPwCtl.dispose();
+    _manualNameCtl.dispose();
+    _mobileCodeCtl.dispose();
+    super.dispose();
+  }
+
+  Future<_PeerLiveStatus?> _fetchSinglePeerStatusOnHost(
+    String peerId,
+    String targetServerHost, {
+    Duration timeout = const Duration(milliseconds: 800),
+  }) async {
+    final authority = RemoteDeskAppStore.parseGateAuthority(targetServerHost);
+    if (authority.isEmpty || peerId.isEmpty) return null;
+    try {
+      final uri = Uri.http(
+        authority,
+        '/api/public/peer-status',
+        {'peer_id': peerId},
+      );
+      final req = await _httpClient.getUrl(uri).timeout(timeout);
+      final resp = await req.close().timeout(timeout);
+      if (resp.statusCode == 200) {
+        final body = await utf8.decoder.bind(resp).join().timeout(timeout);
+        final map = jsonDecode(body);
+        if (map is Map && map['ok'] == true && map['found'] == true) {
+          return _PeerLiveStatus(
+            online: map['online'] == true,
+            inSession: map['in_session'] == true,
+            screenLocked: map['screen_locked'] == true,
+            displayOff: map['display_off'] == true,
+            lidClosed: map['lid_closed'] == true,
+            hubLatestTs: (map['hub_latest_ts'] as num?)?.toDouble() ?? 0.0,
+            latestVersion: map['latest_version']?.toString() ?? '',
+            activeServerHost: targetServerHost,
+          );
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> _autoMigratePeerNodeIfAuthenticated(SavedComputer peer, String newHost) async {
+    if (peer.password.trim().isEmpty) return;
+    final authority = RemoteDeskAppStore.parseGateAuthority(newHost);
+    if (authority.isEmpty) return;
+    final cleanId = peer.id.replaceAll(RegExp(r'[^0-9]'), '');
+    final ts = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final proof = RemoteSessionController.computePeerHubProof(
+      peerId: cleanId,
+      password: peer.password,
+      tsSec: ts,
+    );
+    try {
+      final uri = Uri.http(authority, '/api/public/peer-hub/list');
+      final req = await _httpClient.postUrl(uri).timeout(const Duration(milliseconds: 1500));
+      req.headers.contentType = ContentType.json;
+      final raw = utf8.encode(jsonEncode({
+        'peer_id': cleanId,
+        'ts': ts,
+        'proof': proof,
+        'since_ts': 0,
+        'mobile_code': store.mobileAccessCode,
+        'mobile_uid': store.clientUid,
+      }));
+      req.contentLength = raw.length;
+      req.add(raw);
+      final resp = await req.close().timeout(const Duration(milliseconds: 1500));
+      if (resp.statusCode == 200) {
+        final body = await utf8.decoder.bind(resp).join().timeout(const Duration(milliseconds: 1200));
+        final parsed = jsonDecode(body);
+        if (parsed is Map && parsed['ok'] == true) {
+          final pubKey = parsed['public_key']?.toString().trim() ?? '';
+          final nodes = parsed['cluster_nodes'];
+          if (nodes is List) {
+            final hosts = nodes
+                .whereType<Map>()
+                .map((n) => n['server_host']?.toString() ?? '')
+                .where((h) => h.isNotEmpty);
+            unawaited(store.registerClusterHosts(hosts));
+          }
+          if (pubKey.isNotEmpty) {
+            await store.upsertComputer(
+              id: peer.id,
+              password: peer.password,
+              name: peer.name,
+              serverHost: newHost,
+              serverRelay: newHost,
+              serverKey: pubKey,
+            );
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<_PeerLiveStatus?> _fetchSinglePeerStatus(
+    SavedComputer peer, {
+    Duration timeout = const Duration(milliseconds: 800),
+  }) async {
+    final primaryHost = peer.effectiveServerHost(store.serverHost);
+    final primaryRes = await _fetchSinglePeerStatusOnHost(
+      peer.id,
+      primaryHost,
+      timeout: timeout,
+    );
+    if (primaryRes != null && primaryRes.online) {
+      return primaryRes;
+    }
+    // Multi-Cloud Auto-Discovery (Shanghai / Hangzhou / Beijing 200M):
+    // If computer migrated to another cluster server, discover it automatically without re-scanning QR!
+    final fallbacks = store.knownClusterHosts.where((h) => h != primaryHost).toList();
+    final primaryVer = primaryRes?.latestVersion ?? '';
+    for (final altHost in fallbacks) {
+      final altRes = await _fetchSinglePeerStatusOnHost(peer.id, altHost, timeout: timeout);
+      if (altRes != null && altRes.online) {
+        unawaited(_autoMigratePeerNodeIfAuthenticated(peer, altHost));
+        if (altRes.latestVersion.isEmpty && primaryVer.isNotEmpty) {
+          return _PeerLiveStatus(
+            online: altRes.online,
+            inSession: altRes.inSession,
+            screenLocked: altRes.screenLocked,
+            displayOff: altRes.displayOff,
+            lidClosed: altRes.lidClosed,
+            hubLatestTs: altRes.hubLatestTs,
+            latestVersion: primaryVer,
+            activeServerHost: altRes.activeServerHost,
+          );
+        }
+        return altRes;
+      }
+    }
+    return primaryRes;
+  }
+
+  Future<void> _refreshAllPeerStatuses() async {
+    if (_isPolling) return;
+    if (!store.isMobileAuthorized) {
+      unawaited(_checkPublicOtaOnGate());
+      return;
+    }
+    _authPollTick++;
+    if (_authPollTick % 5 == 0) {
+      final stillOk = await store.verifyMobileAuthorization(
+        appVer: RemoteSessionController.installedAppVersion,
+      );
+      if (!stillOk) return;
+      unawaited(_checkPublicOtaOnGate());
+    }
+    if (!store.hasServerConfigured || store.computers.isEmpty) {
+      unawaited(_checkPublicOtaOnGate());
+      return;
+    }
+    _isPolling = true;
+    try {
+      await RemoteSessionController.refreshInstalledAppVersion();
+      final peers = store.computers;
+      final results = await Future.wait(
+        peers.map((p) => _fetchSinglePeerStatus(p)),
+      );
+      var changed = false;
+      var bestRemoteVer = '';
+      for (var i = 0; i < peers.length; i++) {
+        final id = peers[i].id;
+        final st = results[i];
+        if (st != null) {
+          final prev = _peerStatuses[id];
+          if (st.latestVersion.isNotEmpty &&
+              (bestRemoteVer.isEmpty ||
+                  RemoteSessionController.isNewerVersion(st.latestVersion, bestRemoteVer))) {
+            bestRemoteVer = st.latestVersion;
+          }
+          if (!_hubSeenTs.containsKey(id) && st.hubLatestTs > 0) {
+            // Initialize baseline on first boot or highlight if unread
+            _hubSeenTs[id] = 0.0;
+          }
+          if (prev == null ||
+              prev.online != st.online ||
+              prev.inSession != st.inSession ||
+              prev.screenLocked != st.screenLocked ||
+              prev.displayOff != st.displayOff ||
+              prev.lidClosed != st.lidClosed ||
+              prev.hubLatestTs != st.hubLatestTs) {
+            _peerStatuses[id] = st;
+            changed = true;
+          }
+        }
+      }
+      if (bestRemoteVer.isNotEmpty) {
+        final nextBannerVer = RemoteSessionController.isNewerVersion(bestRemoteVer)
+            ? bestRemoteVer
+            : '';
+        if (_remoteLatestVer != nextBannerVer) {
+          _remoteLatestVer = nextBannerVer;
+          changed = true;
+        }
+      } else if (_remoteLatestVer.isNotEmpty &&
+          !RemoteSessionController.isNewerVersion(_remoteLatestVer)) {
+        _remoteLatestVer = '';
+        changed = true;
+      }
+      if (changed && mounted) {
+        setState(() {});
+      }
+    } finally {
+      _isPolling = false;
+    }
+  }
+
+  void _toast(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            text,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          behavior: SnackBarBehavior.floating,
+          backgroundColor: const Color(0xF20D1F36),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: const BorderSide(color: Color(0x665EEAD4)),
+          ),
+        ),
+      );
+  }
+
+  Future<void> _toggleHomePeerDisplayPower(SavedComputer peer) async {
+    if (peer.password.trim().isEmpty) {
+      _toast('请先在编辑电脑中保存连接密码，或扫码重新绑定后再远程开关屏幕');
+      return;
+    }
+    final curOff = _peerStatuses[peer.id]?.displayOff == true;
+    final nextOff = !curOff;
+    final targetHost = peer.effectiveServerHost(store.serverHost);
+    final ok = await RemoteSessionController.sendPeerPowerCommand(
+      client: _httpClient,
+      serverHost: targetHost,
+      peerId: peer.id,
+      password: peer.password,
+      action: nextOff ? 'screen_off' : 'screen_on',
+      mobileCode: store.mobileAccessCode,
+      mobileUid: store.clientUid,
+    );
+    if (!mounted) return;
+    if (ok) {
+      final prev = _peerStatuses[peer.id];
+      if (prev != null) {
+        setState(() {
+          _peerStatuses[peer.id] = _PeerLiveStatus(
+            online: prev.online,
+            inSession: prev.inSession,
+            screenLocked: prev.screenLocked,
+            displayOff: nextOff,
+            lidClosed: prev.lidClosed,
+            hubLatestTs: prev.hubLatestTs,
+            latestVersion: prev.latestVersion,
+            activeServerHost: prev.activeServerHost,
+          );
+        });
+      }
+      _toast(nextOff ? '已远程关闭「${peer.name}」屏幕（保持在线待命）' : '已远程点亮「${peer.name}」屏幕');
+    } else {
+      _toast('发送失败：请确认电脑在线且已升级至 v3.9.2');
+    }
+  }
+
+  Future<void> _openHomePeerHub(SavedComputer peer) async {
+    if (!store.hasServerConfigured) {
+      _toast('请先扫一次电脑二维码绑定云专线服务器');
+      return;
+    }
+    if (peer.password.trim().isEmpty) {
+      _toast('请先扫码绑定或在电脑编辑中填写连接密码后再打开互通收发台');
+      _openEditPeerDialog(peer);
+      return;
+    }
+    await store.activateServerForPeer(peer);
+    if (!mounted) return;
+    final peerHost = peer.effectiveServerHost(store.serverHost);
+    final tempCtl = RemoteSessionController(
+      bridge: store.bridge,
+      peerId: peer.id,
+      password: peer.password,
+      savedLanIp: peer.lanIp,
+      mobileAccessCode: store.mobileAccessCode,
+      mobileClientUid: store.clientUid,
+      mobileDeviceName: store.deviceModelName,
+      trackpadSensitivity: store.trackpadSensitivity,
+      ensureServerReady: store.syncAllEngineOptions,
+      onUiNotice: _toast,
+      onMobileAuthRevoked: (err) {
+        unawaited(store.markMobileAccessRevoked(err));
+      },
+    );
+    unawaited(tempCtl.prepareHeadlessFileHub(serverHostOverride: peerHost));
+    final st = _peerStatuses[peer.id];
+    if (st != null && st.hubLatestTs > 0) {
+      setState(() => _hubSeenTs[peer.id] = st.hubLatestTs);
+    }
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (_) => FileTransferSheet(
+        controller: tempCtl,
+        peerTitle: peer.name,
+        serverHostOverride: peerHost,
+        onMarkReadTs: (ts) {
+          if (mounted && ts > (_hubSeenTs[peer.id] ?? 0.0)) {
+            setState(() => _hubSeenTs[peer.id] = ts);
+          }
+        },
+      ),
+    );
+    await tempCtl.disconnect();
+    tempCtl.dispose();
+    if (mounted) {
+      unawaited(_refreshAllPeerStatuses());
+    }
+  }
+
+  Future<void> _downloadLatestMobileApk() async {
+    if (Platform.isIOS) {
+      _toast('iPad 请下载新版 IPA，通过 SideStore 或 AltStore 更新安装');
+      return;
+    }
+    if (_otaDownloading) return;
+    final candidates = <String>[
+      for (final c in store.computers)
+        if (c.serverHost.trim().isNotEmpty) c.serverHost.trim(),
+      ...store.knownClusterHosts,
+    ];
+    if (candidates.isEmpty) {
+      _toast('未找到可用更新节点');
+      return;
+    }
+
+    setState(() {
+      _otaDownloading = true;
+      _otaProgress = 0.01;
+      _otaStatusText = '正在请求 200M 云端更新通道...';
+    });
+
+    HttpClient? dlClient;
+    try {
+      String apkUrl = '';
+      String expectedSha = '';
+      for (final h in candidates) {
+        final authority = RemoteDeskAppStore.parseGateAuthority(h);
+        if (authority.isEmpty) continue;
+        try {
+          final uri = Uri.http(authority, '/api/public/apk-ota');
+          final req = await _httpClient.getUrl(uri).timeout(const Duration(seconds: 3));
+          final resp = await req.close().timeout(const Duration(seconds: 3));
+          final body = await utf8.decoder.bind(resp).join().timeout(const Duration(seconds: 3));
+          if (resp.statusCode == 200) {
+            final parsed = jsonDecode(body);
+            final candUrl = (parsed is Map ? parsed['apk_download_url']?.toString() : null) ?? '';
+            if (candUrl.isNotEmpty) {
+              apkUrl = candUrl;
+              expectedSha = (parsed is Map ? parsed['apk_sha256']?.toString() : null)?.trim().toLowerCase() ?? '';
+              break;
+            }
+          }
+        } catch (_) {}
+      }
+      if (apkUrl.isEmpty) {
+        throw Exception('云端暂未就绪 APK 安装包');
+      }
+
+      final destPath = await RemoteSessionController.hostChannel
+              .invokeMethod<String>('prepareOtaApkPath') ??
+          '';
+      if (destPath.isEmpty) {
+        throw Exception('创建本地缓存目录失败');
+      }
+      final partFile = File('$destPath.part');
+      final finalFile = File(destPath);
+      if (await partFile.exists()) await partFile.delete();
+      if (await finalFile.exists()) await finalFile.delete();
+
+      dlClient = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+      final dlReq = await dlClient.getUrl(Uri.parse(apkUrl)).timeout(const Duration(seconds: 10));
+      final dlResp = await dlReq.close().timeout(const Duration(seconds: 15));
+      if (dlResp.statusCode != 200) {
+        throw Exception('下载响应异常 (${dlResp.statusCode})');
+      }
+
+      final totalBytes = dlResp.contentLength;
+      var receivedBytes = 0;
+      var lastUiUpdateMs = 0;
+      final sink = partFile.openWrite();
+      try {
+        await for (final chunk in dlResp) {
+          sink.add(chunk);
+          receivedBytes += chunk.length;
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          if (nowMs - lastUiUpdateMs >= 90 || (totalBytes > 0 && receivedBytes >= totalBytes)) {
+            lastUiUpdateMs = nowMs;
+            if (mounted) {
+              final mbDone = (receivedBytes / 1048576.0).toStringAsFixed(1);
+              if (totalBytes > 0) {
+                final pct = (receivedBytes / totalBytes).clamp(0.01, 1.0);
+                final mbTotal = (totalBytes / 1048576.0).toStringAsFixed(1);
+                setState(() {
+                  _otaProgress = pct;
+                  _otaStatusText =
+                      '正在应用内高速下载 ${(pct * 100).round()}% ($mbDone / $mbTotal MB)';
+                });
+              } else {
+                setState(() {
+                  _otaProgress = 0.5;
+                  _otaStatusText = '正在应用内高速下载 ($mbDone MB)...';
+                });
+              }
+            }
+          }
+        }
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
+
+      if (expectedSha.length == 64) {
+        if (mounted) {
+          setState(() => _otaStatusText = '正在校验安装包完整性 (SHA-256)...');
+        }
+        final digest = await sha256.bind(partFile.openRead()).first;
+        if (digest.toString().toLowerCase() != expectedSha) {
+          await partFile.delete();
+          throw Exception('安装包校验不一致，请重试');
+        }
+      }
+
+      await partFile.rename(finalFile.path);
+      if (mounted) {
+        setState(() {
+          _otaDownloading = false;
+          _otaProgress = 1.0;
+          _otaStatusText = '';
+        });
+      }
+
+      final launchRes = await RemoteSessionController.hostChannel
+              .invokeMethod<String>('installOtaApk', finalFile.path) ??
+          'error';
+      if (!mounted) return;
+      if (launchRes == 'installer_launched') {
+        _toast('安装包已就绪，请在弹出的系统窗口点「更新」（装完自动清理安装包，零残留）');
+      } else if (launchRes == 'need_install_permission') {
+        _toast('首次应用内更新请开启「允许来自此来源的应用」，返回后将自动弹出安装框');
+      } else {
+        await RemoteSessionController.hostChannel.invokeMethod<bool>('openExternalUrl', apkUrl);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _otaDownloading = false;
+          _otaProgress = 0.0;
+          _otaStatusText = '';
+        });
+        _toast('应用内更新下载失败：$e');
+      }
+    } finally {
+      dlClient?.close(force: true);
+    }
+  }
+
+  Future<void> _scanQrAndConnect() async {
+    try {
+      final raw = await RemoteSessionController.hostChannel
+          .invokeMethod<String>('scanQr');
+      if (raw == null || raw.trim().isEmpty) return;
+      await _handlePairingString(raw, sourceLabel: '扫码');
+    } catch (e) {
+      _toast('相机扫码未能启动，可使用右侧「剪贴板导入」：$e');
+    }
+  }
+
+  Future<void> _importFromClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final raw = data?.text?.trim() ?? '';
+    if (raw.isEmpty) {
+      _toast('剪贴板为空，请先复制电脑端配对码');
+      return;
+    }
+    await _handlePairingString(raw, sourceLabel: '剪贴板');
+  }
+
+  Future<void> _handlePairingString(String raw, {required String sourceLabel}) async {
+    final profile = PairingConfigParser.parse(raw);
+    if (profile == null) {
+      _toast('未识别到有效的 RemoteDesk 配对信息');
+      return;
+    }
+    final savedPeer = await store.applyPairingProfile(profile);
+    if (!mounted) return;
+    if (savedPeer != null) {
+      _toast('$sourceLabel绑定成功，正在直连 ${savedPeer.name}...');
+      _launchSession(savedPeer);
+    } else {
+      _toast('上海 200M 专线密钥已配置成功！请输入电脑 ID 连接');
+      setState(() => _showManualExpand = true);
+    }
+  }
+
+  Future<void> _launchSession(SavedComputer peer, {bool bypassBusyCheck = false}) async {
+    if (!store.isMobileAuthorized) {
+      _toast('请先输入机主发放的手机/平板专属授权码激活');
+      return;
+    }
+    if (!store.hasServerConfigured) {
+      _toast('请先扫一次电脑窗口右侧二维码绑定上海专线');
+      _openServerConfigDialog();
+      return;
+    }
+    if (!store.engineReady) {
+      _toast('底层硬解引擎正在初始化，请稍候 1 秒重试');
+      return;
+    }
+
+    // Verify mobile access code & pre-whitelist current 5G/Wi-Fi IP on target computer's cloud server
+    final targetHost = peer.effectiveServerHost(store.serverHost);
+    final authOk = await store.verifyMobileAuthorization(
+      targetHost: targetHost,
+      appVer: RemoteSessionController.installedAppVersion,
+    );
+    if (!authOk) {
+      if (mounted) {
+        _toast(store.mobileAuthError.isNotEmpty ? store.mobileAuthError : '手机授权码已被机主收回或停用');
+      }
+      return;
+    }
+
+    _PeerLiveStatus? latest = _peerStatuses[peer.id];
+    if (!bypassBusyCheck) {
+      latest = await _fetchSinglePeerStatus(
+            peer,
+            timeout: const Duration(milliseconds: 1200),
+          ) ??
+          latest;
+      if (latest != null) {
+        _peerStatuses[peer.id] = latest;
+      }
+      if (latest != null && latest.online && latest.inSession && mounted) {
+        final proceed = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            backgroundColor: const Color(0xF5081222),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20),
+              side: const BorderSide(color: GlacierColors.glassBorder),
+            ),
+            title: const Row(
+              children: [
+                Icon(Icons.warning_amber_rounded, color: Color(0xFFF59E0B), size: 22),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '该电脑正在被控制',
+                    style: TextStyle(color: GlacierColors.ink, fontSize: 16, fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ],
+            ),
+            content: Text(
+              '电脑「${peer.name}」当前正被另一台平板或电脑远控中。\n多台设备同时连接会共用并争抢同一个鼠标光标，确定仍要接入吗？',
+              style: const TextStyle(color: GlacierColors.sub, fontSize: 13, height: 1.45),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('暂不连接'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFFF59E0B),
+                  foregroundColor: const Color(0xFF1F1300),
+                ),
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('仍要接入', style: TextStyle(fontWeight: FontWeight.w700)),
+              ),
+            ],
+          ),
+        );
+        if (proceed != true || !mounted) return;
+      }
+    }
+
+    // Ensure peer migration & mobile IP firewall whitelisting finish synchronously on the peer's live cloud server!
+    final discoveredHost = (latest != null && latest.online && latest.activeServerHost.isNotEmpty)
+        ? latest.activeServerHost
+        : peer.effectiveServerHost(store.serverHost);
+    if (discoveredHost != peer.effectiveServerHost(store.serverHost)) {
+      await _autoMigratePeerNodeIfAuthenticated(peer, discoveredHost);
+    }
+    final refreshedPeer = store.computers.where((c) => c.id == peer.id).firstOrNull ?? peer;
+    final finalHost = refreshedPeer.effectiveServerHost(store.serverHost);
+    if (finalHost != targetHost) {
+      final migratedAuthOk = await store.verifyMobileAuthorization(
+        targetHost: finalHost,
+        appVer: RemoteSessionController.installedAppVersion,
+      );
+      if (!migratedAuthOk) {
+        if (mounted) {
+          _toast(store.mobileAuthError.isNotEmpty ? store.mobileAuthError : '目标云节点手机授权校验失败');
+        }
+        return;
+      }
+    }
+    await store.activateServerForPeer(refreshedPeer);
+    await store.upsertComputer(id: refreshedPeer.id, password: refreshedPeer.password, name: refreshedPeer.name);
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => RemoteSessionScreen(
+          store: store,
+          peerId: peer.id,
+          initialPassword: peer.password,
+          peerTitle: peer.name,
+        ),
+      ),
+    );
+    if (mounted) {
+      unawaited(_refreshAllPeerStatuses());
+    }
+  }
+
+  void _openServerConfigDialog() {
+    final hostCtl = TextEditingController(
+        text: store.serverHost.isEmpty ? '106.14.68.48' : store.serverHost);
+    final keyCtl = TextEditingController(text: store.serverKey);
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xF5081222),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: const BorderSide(color: GlacierColors.glassBorder),
+        ),
+        title: const Text('多云 200M 专线服务器配置',
+            style: TextStyle(color: GlacierColors.ink, fontSize: 16)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: hostCtl,
+              style: const TextStyle(color: GlacierColors.ink),
+              decoration: const InputDecoration(
+                labelText: '中转服务器地址 (Host / Relay)',
+                labelStyle: TextStyle(color: GlacierColors.muted),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: keyCtl,
+              style: const TextStyle(color: GlacierColors.ink, fontSize: 13),
+              decoration: const InputDecoration(
+                labelText: '服务器公钥 (Key)',
+                labelStyle: TextStyle(color: GlacierColors.muted),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: GlacierColors.accent,
+              foregroundColor: GlacierColors.accentInk,
+            ),
+            onPressed: () async {
+              final h = hostCtl.text.trim();
+              final k = keyCtl.text.trim();
+              if (h.isEmpty || k.isEmpty) return;
+              await store.saveServerConfig(host: h, relay: h, publicKey: k);
+              if (ctx.mounted) Navigator.pop(ctx);
+              _toast('已保存上海专线服务器配置');
+            },
+            child: const Text('保存', style: TextStyle(fontWeight: FontWeight.w700)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openEditPeerDialog(SavedComputer peer) {
+    final nameCtl = TextEditingController(text: peer.name);
+    final pwCtl = TextEditingController(text: peer.password);
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xF5081222),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: const BorderSide(color: GlacierColors.glassBorder),
+        ),
+        title: Text('编辑设备 ${peer.id}',
+            style: const TextStyle(color: GlacierColors.ink, fontSize: 16)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: nameCtl,
+              style: const TextStyle(color: GlacierColors.ink),
+              decoration: const InputDecoration(
+                labelText: '电脑备注名称',
+                labelStyle: TextStyle(color: GlacierColors.muted),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: pwCtl,
+              style: const TextStyle(color: GlacierColors.ink),
+              decoration: const InputDecoration(
+                labelText: '固定无人值守密码',
+                labelStyle: TextStyle(color: GlacierColors.muted),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await store.removeComputer(peer.id);
+              if (ctx.mounted) Navigator.pop(ctx);
+            },
+            child: const Text('删除设备', style: TextStyle(color: GlacierColors.danger)),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: GlacierColors.accent,
+              foregroundColor: GlacierColors.accentInk,
+            ),
+            onPressed: () async {
+              await store.upsertComputer(
+                id: peer.id,
+                password: pwCtl.text.trim(),
+                name: nameCtl.text.trim(),
+              );
+              if (ctx.mounted) Navigator.pop(ctx);
+            },
+            child: const Text('保存', style: TextStyle(fontWeight: FontWeight.w700)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _submitMobileAccessActivation() async {
+    if (_activatingMobileCode) return;
+    final code = _mobileCodeCtl.text.trim().toUpperCase();
+    if (code.isEmpty) {
+      setState(() => _localMobileAuthErr = '请输入机主发放的 RDM- 开头手机专属授权码');
+      return;
+    }
+    setState(() {
+      _activatingMobileCode = true;
+      _localMobileAuthErr = '';
+    });
+    final res = await store.activateMobileAccessCode(
+      code,
+      appVer: RemoteSessionController.installedAppVersion,
+    );
+    if (!mounted) return;
+    setState(() {
+      _activatingMobileCode = false;
+      _localMobileAuthErr = res.ok ? '' : res.error;
+    });
+    if (res.ok) {
+      _mobileCodeCtl.clear();
+      _toast('手机授权激活成功！${store.computers.isNotEmpty ? "原有保存的电脑记录已恢复" : "现在可扫码连接电脑"}');
+      unawaited(_refreshAllPeerStatuses());
+    }
+  }
+
+  Widget _buildMobileAuthGateView() {
+    final errMsg = _localMobileAuthErr.isNotEmpty ? _localMobileAuthErr : store.mobileAuthError;
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (_remoteLatestVer.isNotEmpty &&
+                  RemoteSessionController.isNewerVersion(_remoteLatestVer)) ...[
+                Container(
+                  margin: const EdgeInsets.only(bottom: 14),
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                  decoration: BoxDecoration(
+                    color: const Color(0x332DD4BF),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: const Color(0x885EEAD4)),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.system_update_rounded, color: GlacierColors.accent, size: 20),
+                      const SizedBox(width: 9),
+                      Expanded(
+                        child: Text(
+                          _otaDownloading ? _otaStatusText : '发现新版 v$_remoteLatestVer',
+                          style: const TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                      if (!_otaDownloading)
+                        FilledButton(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: GlacierColors.accent,
+                            foregroundColor: GlacierColors.accentInk,
+                            visualDensity: VisualDensity.compact,
+                          ),
+                          onPressed: _downloadLatestMobileApk,
+                          child: const Text('立即更新', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12)),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+              GlacierGlassCard(
+                padding: const EdgeInsets.fromLTRB(22, 26, 22, 22),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 56,
+                      height: 56,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: const Color(0x265EEAD4),
+                        border: Border.all(color: const Color(0x775EEAD4)),
+                      ),
+                      child: const Icon(Icons.verified_user_rounded, color: GlacierColors.accent, size: 30),
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      'RemoteDesk 移动端授权验证 (v${RemoteSessionController.installedAppVersion})',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 17,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    const Text(
+                      '为防止安装包或电脑配对码外泄造成他人盗连，本软件需输入机主发放的「手机/平板专属授权码 (RDM-)」激活后方可使用。',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: GlacierColors.sub, fontSize: 12.6, height: 1.48),
+                    ),
+                    if (store.computers.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                        decoration: BoxDecoration(
+                          color: const Color(0x2234D399),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: const Color(0x6634D399)),
+                        ),
+                        child: Text(
+                          '✅ 本机已保存的 ${store.computers.length} 台电脑记录完好无损，输入授权码解锁后即可直接连接',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Color(0xFFA7F3D0), fontSize: 12, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 16),
+                    TextField(
+                      controller: _mobileCodeCtl,
+                      textCapitalization: TextCapitalization.characters,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        fontFamily: 'monospace',
+                        letterSpacing: 1.1,
+                      ),
+                      decoration: InputDecoration(
+                        hintText: '例如：RDM-8F3K-92MA',
+                        hintStyle: const TextStyle(color: GlacierColors.muted, fontSize: 14),
+                        filled: true,
+                        fillColor: const Color(0xAA040A16),
+                        suffixIcon: IconButton(
+                          tooltip: '粘贴剪贴板授权码',
+                          icon: const Icon(Icons.content_paste_rounded, color: GlacierColors.accent, size: 20),
+                          onPressed: () async {
+                            final clip = await Clipboard.getData(Clipboard.kTextPlain);
+                            final txt = clip?.text?.trim() ?? '';
+                            if (txt.isNotEmpty) {
+                              _mobileCodeCtl.text = txt.toUpperCase();
+                            }
+                          },
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: const BorderSide(color: GlacierColors.glassBorder),
+                        ),
+                      ),
+                      onSubmitted: (_) => _submitMobileAccessActivation(),
+                    ),
+                    if (errMsg.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: const Color(0x33F43F5E),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: const Color(0x88FB7185)),
+                        ),
+                        child: Text(
+                          '⚠️ $errMsg',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Color(0xFFFECDD3), fontSize: 12.2, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 16),
+                    SizedBox(
+                      width: double.infinity,
+                      height: 46,
+                      child: FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: GlacierColors.accent,
+                          foregroundColor: GlacierColors.accentInk,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
+                        ),
+                        onPressed: _activatingMobileCode ? null : _submitMobileAccessActivation,
+                        icon: _activatingMobileCode
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(strokeWidth: 2.2, color: GlacierColors.accentInk),
+                              )
+                            : const Icon(Icons.lock_open_rounded, size: 19),
+                        label: Text(
+                          _activatingMobileCode ? '正在连接云端验证授权...' : '立即验证并解锁 App',
+                          style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      '本机标识：${store.deviceModelName} (${store.clientUid})',
+                      style: const TextStyle(color: GlacierColors.muted, fontSize: 11.2, fontFamily: 'monospace'),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openMobileAuthInfoDialog() {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xF5081222),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: const BorderSide(color: GlacierColors.glassBorder),
+        ),
+        title: const Text('移动端授权状态', style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700)),
+        content: Text(
+          '当前授权码：${store.mobileAccessCode}\n'
+          '授权备注：${store.mobileAccessLabel.isEmpty ? "已激活" : store.mobileAccessLabel}\n'
+          '绑定设备：${store.deviceModelName}',
+          style: const TextStyle(color: GlacierColors.sub, fontSize: 13, height: 1.55),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              Navigator.pop(ctx);
+              await store.markMobileAccessRevoked('已退出当前授权码，请重新输入新授权码');
+            },
+            child: const Text('更换授权码', style: TextStyle(color: GlacierColors.warn)),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: GlacierColors.accent,
+              foregroundColor: GlacierColors.accentInk,
+            ),
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('确定', style: TextStyle(fontWeight: FontWeight.w700)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: GlacierColors.bgBase,
+      body: GlacierScaffoldBackground(
+        child: SafeArea(
+          child: ListenableBuilder(
+            listenable: store,
+            builder: (context, _) {
+              if (!store.prefsLoaded) {
+                return const Center(
+                  child: CircularProgressIndicator(color: GlacierColors.accent),
+                );
+              }
+              if (!store.isMobileAuthorized) {
+                return _buildMobileAuthGateView();
+              }
+              return ListView(
+                padding: const EdgeInsets.fromLTRB(18, 14, 18, 28),
+                children: [
+                  // Top Status Header
+                  GlacierGlassCard(
+                    padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 11),
+                    borderRadius: 999,
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 10,
+                          height: 10,
+                          decoration: const BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: GlacierColors.accent,
+                            boxShadow: [
+                              BoxShadow(color: GlacierColors.accent, blurRadius: 10),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 9),
+                        Expanded(
+                          child: Text(
+                            'RemoteDesk · 远控端 v${RemoteSessionController.installedAppVersion}',
+                            style: const TextStyle(
+                              color: GlacierColors.ink,
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        GlacierPill(
+                          icon: Icons.verified_user_rounded,
+                          text: store.mobileAccessLabel.isNotEmpty
+                              ? store.mobileAccessLabel
+                              : '已授权',
+                          active: true,
+                          onTap: _openMobileAuthInfoDialog,
+                        ),
+                        const SizedBox(width: 6),
+                        GlacierPill(
+                          icon: store.hasServerConfigured
+                              ? Icons.bolt_rounded
+                              : Icons.qr_code_2_rounded,
+                          text: store.hasServerConfigured
+                              ? (store.knownClusterHosts.length > 1
+                                  ? '多云 200M (${store.knownClusterHosts.length}节点)'
+                                  : '200M 专线已就绪')
+                              : '点此或扫码配私服',
+                          active: store.hasServerConfigured,
+                          warning: !store.hasServerConfigured,
+                          onTap: _openServerConfigDialog,
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  const SizedBox(height: 16),
+
+                  if (_remoteLatestVer.isNotEmpty &&
+                      RemoteSessionController.isNewerVersion(_remoteLatestVer)) ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                      decoration: BoxDecoration(
+                        gradient: const LinearGradient(
+                          colors: [Color(0x382DD4BF), Color(0x2838BDF8)],
+                        ),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: const Color(0x885EEAD4)),
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Row(
+                            children: [
+                              const Icon(Icons.system_update_rounded,
+                                  color: GlacierColors.accent, size: 22),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      '发现新版移动端 RemoteDesk v$_remoteLatestVer',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      _otaDownloading && _otaStatusText.isNotEmpty
+                                          ? _otaStatusText
+                                          : (Platform.isIOS
+                                              ? '下载新版 IPA 后，通过 SideStore 或 AltStore 更新'
+                                              : '应用内直下并直弹安装（不跳浏览器 · 安装后自动清理零残留）'),
+                                      style: const TextStyle(
+                                          color: Color(0xFFD8E8F8), fontSize: 11.5),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              FilledButton(
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: GlacierColors.accent,
+                                  foregroundColor: GlacierColors.accentInk,
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 12, vertical: 8),
+                                ),
+                                onPressed:
+                                    _otaDownloading ? null : _downloadLatestMobileApk,
+                                child: Text(
+                                  _otaDownloading
+                                      ? '${(_otaProgress * 100).round()}%'
+                                      : '一键更新',
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.w700, fontSize: 12.5),
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (_otaDownloading) ...[
+                            const SizedBox(height: 8),
+                            LinearProgressIndicator(
+                              value: _otaProgress > 0.02 ? _otaProgress : null,
+                              backgroundColor: const Color(0x2EFFFFFF),
+                              color: GlacierColors.accent,
+                              minHeight: 4,
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+
+                  // 1-Scan Auto-Bind Card
+                  GlacierGlassCard(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          '一码秒连电脑（60 帧硬解 · 零敏感权限）',
+                          style: TextStyle(
+                            color: GlacierColors.ink,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 5),
+                        const Text(
+                          '对准电脑 RemoteDesk 窗口右侧二维码扫一次，自动识别并绑定上海/杭州/北京多云 200M 节点密钥、电脑 ID 与密码。',
+                          style: TextStyle(
+                            color: GlacierColors.muted,
+                            fontSize: 12.5,
+                            height: 1.4,
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        Row(
+                          children: [
+                            Expanded(
+                              flex: 6,
+                              child: FilledButton.icon(
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: GlacierColors.accent,
+                                  foregroundColor: GlacierColors.accentInk,
+                                  padding: const EdgeInsets.symmetric(vertical: 13),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(13),
+                                  ),
+                                ),
+                                onPressed: _scanQrAndConnect,
+                                icon: const Icon(Icons.qr_code_scanner_rounded, size: 20),
+                                label: const Text(
+                                  '扫码一键绑定电脑',
+                                  style: TextStyle(
+                                      fontWeight: FontWeight.w700, fontSize: 14),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              flex: 4,
+                              child: OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: GlacierColors.ink,
+                                  side: const BorderSide(color: Color(0x36FFFFFF)),
+                                  padding: const EdgeInsets.symmetric(vertical: 13),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(13),
+                                  ),
+                                ),
+                                onPressed: _importFromClipboard,
+                                icon: const Icon(Icons.content_paste_rounded, size: 18),
+                                label: const Text(
+                                  '剪贴板导入',
+                                  style: TextStyle(
+                                      fontWeight: FontWeight.w600, fontSize: 13),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  const SizedBox(height: 16),
+
+                  // Saved Computers Section
+                  if (store.computers.isNotEmpty) ...[
+                    const Padding(
+                      padding: EdgeInsets.only(left: 4, bottom: 8),
+                      child: Text(
+                        '我的电脑（点一下直连）',
+                        style: TextStyle(
+                          color: GlacierColors.sub,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    for (final peer in store.computers)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: GlacierGlassCard(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 16, vertical: 14),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 42,
+                                height: 42,
+                                decoration: BoxDecoration(
+                                  color: const Color(0x222DD4BF),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border:
+                                      Border.all(color: const Color(0x445EEAD4)),
+                                ),
+                                child: const Icon(Icons.laptop_windows_rounded,
+                                    color: GlacierColors.accent, size: 22),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      peer.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: GlacierColors.ink,
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 3),
+                                    Wrap(
+                                      spacing: 6,
+                                      runSpacing: 4,
+                                      crossAxisAlignment: WrapCrossAlignment.center,
+                                      children: [
+                                        Text(
+                                          'ID: ${peer.id}',
+                                          style: const TextStyle(
+                                            color: GlacierColors.muted,
+                                            fontSize: 12.2,
+                                            fontFamily: 'monospace',
+                                          ),
+                                        ),
+                                        if (_peerStatuses[peer.id] != null) ...[
+                                          if (_peerStatuses[peer.id]!.online &&
+                                              _peerStatuses[peer.id]!.inSession)
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(
+                                                  horizontal: 7, vertical: 2),
+                                              decoration: BoxDecoration(
+                                                color: const Color(0x33F97316),
+                                                borderRadius: BorderRadius.circular(999),
+                                                border: Border.all(
+                                                    color: const Color(0x88FB923C)),
+                                              ),
+                                              child: const Text(
+                                                '正在被控制',
+                                                style: TextStyle(
+                                                  color: Color(0xFFFED7AA),
+                                                  fontSize: 10.5,
+                                                  fontWeight: FontWeight.w700,
+                                                ),
+                                              ),
+                                            )
+                                          else if (_peerStatuses[peer.id]!.online)
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(
+                                                  horizontal: 7, vertical: 2),
+                                              decoration: BoxDecoration(
+                                                color: const Color(0x262DD4BF),
+                                                borderRadius: BorderRadius.circular(999),
+                                                border: Border.all(
+                                                    color: const Color(0x665EEAD4)),
+                                              ),
+                                              child: Text(
+                                                _peerStatuses[peer.id]!.lidClosed
+                                                    ? '已合盖 · 在线可控'
+                                                    : (_peerStatuses[peer.id]!.displayOff
+                                                        ? (_peerStatuses[peer.id]!.screenLocked
+                                                            ? '已锁屏 · 电源息屏'
+                                                            : '在线 · 电源息屏')
+                                                        : (_peerStatuses[peer.id]!.screenLocked
+                                                            ? '在线 · 已锁屏'
+                                                            : '空闲在线')),
+                                                style: const TextStyle(
+                                                  color: Color(0xFFCCFBF1),
+                                                  fontSize: 10.5,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                            )
+                                          else
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(
+                                                  horizontal: 7, vertical: 2),
+                                              decoration: BoxDecoration(
+                                                color: const Color(0x14FFFFFF),
+                                                borderRadius: BorderRadius.circular(999),
+                                                border: Border.all(
+                                                    color: const Color(0x24FFFFFF)),
+                                              ),
+                                              child: const Text(
+                                                '离线',
+                                                style: TextStyle(
+                                                  color: GlacierColors.muted,
+                                                  fontSize: 10.5,
+                                                ),
+                                              ),
+                                            ),
+                                        ],
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              if (_peerStatuses[peer.id]?.online == true &&
+                                  _peerStatuses[peer.id]?.lidClosed != true)
+                                IconButton(
+                                  tooltip: (_peerStatuses[peer.id]?.displayOff == true)
+                                      ? '远程点亮屏幕'
+                                      : '远程电源息屏',
+                                  onPressed: () => _toggleHomePeerDisplayPower(peer),
+                                  icon: Icon(
+                                    (_peerStatuses[peer.id]?.displayOff == true)
+                                        ? Icons.wb_sunny_rounded
+                                        : Icons.bedtime_outlined,
+                                    color: (_peerStatuses[peer.id]?.displayOff == true)
+                                        ? const Color(0xFFFBBF24)
+                                        : GlacierColors.sub,
+                                    size: 20,
+                                  ),
+                                ),
+                              IconButton(
+                                tooltip: '编辑/删除',
+                                onPressed: () => _openEditPeerDialog(peer),
+                                icon: const Icon(Icons.more_horiz_rounded,
+                                    color: GlacierColors.muted),
+                              ),
+                              Stack(
+                                clipBehavior: Clip.none,
+                                children: [
+                                  OutlinedButton.icon(
+                                    style: OutlinedButton.styleFrom(
+                                      foregroundColor: Colors.white,
+                                      side: const BorderSide(color: Color(0x555EEAD4)),
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 10, vertical: 9),
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(11),
+                                      ),
+                                    ),
+                                    onPressed: () => _openHomePeerHub(peer),
+                                    icon: const Icon(Icons.forum_outlined,
+                                        color: GlacierColors.accent, size: 16),
+                                    label: const Text(
+                                      '互通',
+                                      style: TextStyle(
+                                          fontWeight: FontWeight.w700, fontSize: 12.5),
+                                    ),
+                                  ),
+                                  if ((_peerStatuses[peer.id]?.hubLatestTs ?? 0.0) >
+                                      (_hubSeenTs[peer.id] ?? 0.0))
+                                    Positioned(
+                                      right: -2,
+                                      top: -2,
+                                      child: Container(
+                                        width: 9,
+                                        height: 9,
+                                        decoration: const BoxDecoration(
+                                          color: Color(0xFFF43F5E),
+                                          shape: BoxShape.circle,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(width: 7),
+                              FilledButton(
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: (_peerStatuses[peer.id]?.inSession == true)
+                                      ? const Color(0xFFF59E0B)
+                                      : GlacierColors.accent,
+                                  foregroundColor: (_peerStatuses[peer.id]?.inSession == true)
+                                      ? const Color(0xFF1F1300)
+                                      : GlacierColors.accentInk,
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 15, vertical: 10),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(11),
+                                  ),
+                                ),
+                                onPressed: () => _launchSession(peer),
+                                child: Text(
+                                  (_peerStatuses[peer.id]?.inSession == true)
+                                      ? '被控制中'
+                                      : '立即远控',
+                                  style: const TextStyle(fontWeight: FontWeight.w700),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    const SizedBox(height: 6),
+                  ],
+
+                  // Manual ID Connect Card
+                  GlacierGlassCard(
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        InkWell(
+                          onTap: () =>
+                              setState(() => _showManualExpand = !_showManualExpand),
+                          child: Row(
+                            children: [
+                              const Icon(Icons.dialpad_rounded,
+                                  color: GlacierColors.sub, size: 18),
+                              const SizedBox(width: 8),
+                              const Expanded(
+                                child: Text(
+                                  '手动输入设备 ID 连接其他电脑',
+                                  style: TextStyle(
+                                    color: GlacierColors.ink,
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                              Icon(
+                                _showManualExpand
+                                    ? Icons.expand_less_rounded
+                                    : Icons.expand_more_rounded,
+                                color: GlacierColors.muted,
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (_showManualExpand || store.computers.isEmpty) ...[
+                          const SizedBox(height: 12),
+                          TextField(
+                            controller: _manualIdCtl,
+                            keyboardType: TextInputType.number,
+                            style: const TextStyle(
+                                color: GlacierColors.ink, fontFamily: 'monospace'),
+                            decoration: InputDecoration(
+                              labelText: '电脑 9 位设备 ID（如 160102674）',
+                              labelStyle:
+                                  const TextStyle(color: GlacierColors.muted, fontSize: 13),
+                              filled: true,
+                              fillColor: const Color(0x66030812),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          TextField(
+                            controller: _manualPwCtl,
+                            obscureText: true,
+                            style: const TextStyle(color: GlacierColors.ink),
+                            decoration: InputDecoration(
+                              labelText: '连接密码',
+                              labelStyle:
+                                  const TextStyle(color: GlacierColors.muted, fontSize: 13),
+                              filled: true,
+                              fillColor: const Color(0x66030812),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          TextField(
+                            controller: _manualNameCtl,
+                            style: const TextStyle(color: GlacierColors.ink),
+                            decoration: InputDecoration(
+                              labelText: '电脑名称备注（可选，如 宿舍台式机）',
+                              labelStyle:
+                                  const TextStyle(color: GlacierColors.muted, fontSize: 13),
+                              filled: true,
+                              fillColor: const Color(0x66030812),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          FilledButton(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: GlacierColors.accent,
+                              foregroundColor: GlacierColors.accentInk,
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                            onPressed: () async {
+                              final id =
+                                  _manualIdCtl.text.replaceAll(' ', '').trim();
+                              final pw = _manualPwCtl.text.trim();
+                              if (id.length < 6) {
+                                _toast('请输入有效的电脑设备 ID');
+                                return;
+                              }
+                              final saved = await store.upsertComputer(
+                                id: id,
+                                password: pw,
+                                name: _manualNameCtl.text.trim(),
+                              );
+                              _launchSession(saved);
+                            },
+                            child: const Text('保存并立即连接',
+                                style: TextStyle(fontWeight: FontWeight.w700)),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}

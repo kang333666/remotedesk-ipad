@@ -1,0 +1,78 @@
+name: Build RemoteDesk for iPad
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['app/**', 'ci/**', '.github/workflows/build-ipad.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipad-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unsigned-ipa:
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: '15.0'
+      VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/.vcpkg-binary-cache,readwrite'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Install Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: '3.24.5'
+          channel: stable
+          cache: true
+      - name: Analyze and test shared client
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+      - name: Check out RustDesk 1.5.3 engine
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: '1.5.3'
+          submodules: recursive
+          path: engine
+          persist-credentials: false
+      - name: Install native prerequisites
+        run: brew install nasm yasm
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: '1.81.0'
+          targets: aarch64-apple-ios
+          components: rustfmt
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          workspaces: engine
+          key: ipad-engine-1.5.3
+      - name: Cache native dependency binaries
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .vcpkg-binary-cache
+          key: ipad-vcpkg-9e593bb-${{ runner.arch }}-${{ hashFiles('ci/build_ipad.sh') }}
+      - name: Set up vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgGitCommitId: '9e593bb18ea69cc5095e012465dcd675a822ed0d'
+          doNotCache: true
+      - name: Build engine and unsigned IPA
+        run: bash ci/build_ipad.sh
+      - name: Upload IPA and checksums
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: RemoteDesk-iPad-unsigned
+          path: output/*
+          if-no-files-found: error
+          retention-days: 3

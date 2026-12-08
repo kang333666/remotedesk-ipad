@@ -1,0 +1,4 @@
+// Generated native link flags are supplied by scripts/build_ipad.sh.
+#include? "RustDesk.generated.xcconfig"
+IPHONEOS_DEPLOYMENT_TARGET = 15.0
+ENABLE_BITCODE = NO
