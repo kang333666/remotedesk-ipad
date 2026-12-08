@@ -29,6 +29,9 @@ cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --loc
 )
 (
   cd "$engine"
+  cargo fetch --locked --target aarch64-apple-ios
+  python3 "$repo_root/ci/patch_ios_engine.py" --ios-crates
+  cargo clean --release --target aarch64-apple-ios -p system-configuration
   flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs \
     --dart-output ./flutter/lib/generated_bridge.dart \
     --c-output ./flutter/ios/Runner/bridge_generated.h
@@ -40,6 +43,12 @@ cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --loc
 
 mkdir -p "$app/ios/Native"
 cp "$engine/target/aarch64-apple-ios/release/liblibrustdesk.a" "$app/ios/Native/"
+jpeg_dir="$VCPKG_ROOT/installed/arm64-ios/lib"
+if [[ -f "$jpeg_dir/libjpeg.a" ]]; then
+  cp "$jpeg_dir/libjpeg.a" "$app/ios/Native/libjpeg.a"
+else
+  cp "$jpeg_dir/libjpeg-static.a" "$app/ios/Native/libjpeg.a"
+fi
 python3 "$repo_root/ci/link_engine.py" "$app" "$repo_root/native-build.log"
 (
   cd "$app"

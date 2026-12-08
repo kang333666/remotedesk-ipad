@@ -45,6 +45,7 @@ def main() -> None:
     config = app / 'ios/Flutter/RustDesk.generated.xcconfig'
     config.write_text(
         'OTHER_LDFLAGS = $(inherited) -force_load "$(PROJECT_DIR)/Native/liblibrustdesk.a" '
+        '"$(PROJECT_DIR)/Native/libjpeg.a" '
         + flags + ' -Wl,-export_dynamic ' + force_symbols + '\n'
         + 'DEAD_CODE_STRIPPING = NO\nSTRIP_INSTALLED_PRODUCT = NO\n', encoding='utf-8')
     print(f'Configured {len(required)} iOS FFI entry points')
