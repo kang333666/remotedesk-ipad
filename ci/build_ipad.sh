@@ -10,6 +10,14 @@ test -d "$engine/libs/hbb_common/src" || { echo 'RustDesk submodules are missing
 
 # Keep the generated Rust wire ABI on the same FRB release as the existing client.
 python3 "$repo_root/ci/patch_ios_engine.py" "$engine"
+# Upstream uses extended_text 13 for bridge generation on Flutter 3.22/3.24.
+# Only the native wire code is used; RemoteDesk's own pubspec is unchanged.
+python3 - "$engine/flutter/pubspec.yaml" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+path.write_text(path.read_text().replace('extended_text: 14.0.0', 'extended_text: 13.0.0'))
+PY
 cargo install cargo-expand --version 1.0.95 --locked
 cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --locked
 (
