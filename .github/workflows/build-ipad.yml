@@ -21,9 +21,10 @@ concurrency:
 
 jobs:
   unsigned-ipa:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 180
     env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
       IPHONEOS_DEPLOYMENT_TARGET: '15.0'
       VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/.vcpkg-binary-cache,readwrite'
     steps:
