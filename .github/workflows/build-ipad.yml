@@ -1,7 +1,13 @@
 name: Build RemoteDesk for iPad
+run-name: ${{ inputs.request_id || format('iPad {0}', github.sha) }}
 
 on:
   workflow_dispatch:
+    inputs:
+      request_id:
+        description: Build request identifier
+        required: false
+        type: string
   push:
     branches: [main]
     paths: ['app/**', 'ci/**', '.github/workflows/build-ipad.yml']
@@ -73,6 +79,9 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: RemoteDesk-iPad-unsigned
-          path: output/*
+          path: |
+            output/*.ipa
+            output/SHA256SUMS.txt
+            output/INSTALL.txt
           if-no-files-found: error
           retention-days: 3

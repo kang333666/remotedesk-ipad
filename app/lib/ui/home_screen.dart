@@ -478,7 +478,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _downloadLatestMobileApk() async {
     if (Platform.isIOS) {
-      _toast('iPad 请下载新版 IPA，通过 SideStore 或 AltStore 更新安装');
+      await _openLatestIpa();
       return;
     }
     if (_otaDownloading) return;
@@ -621,6 +621,37 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     } finally {
       dlClient?.close(force: true);
     }
+  }
+
+  Future<void> _openLatestIpa() async {
+    final hosts = <String>{
+      for (final c in store.computers)
+        if (c.serverHost.trim().isNotEmpty) c.serverHost.trim(),
+      ...store.knownClusterHosts,
+    };
+    for (final host in hosts) {
+      final authority = RemoteDeskAppStore.parseGateAuthority(host);
+      if (authority.isEmpty) continue;
+      try {
+        final req = await _httpClient
+            .getUrl(Uri.http(authority, '/api/public/mobile-ota'))
+            .timeout(const Duration(seconds: 3));
+        final resp = await req.close().timeout(const Duration(seconds: 3));
+        final body = await utf8.decoder.bind(resp).join()
+            .timeout(const Duration(seconds: 3));
+        if (resp.statusCode != 200) continue;
+        final data = jsonDecode(body);
+        final url = data is Map ? data['ipa_download_url']?.toString() ?? '' : '';
+        if (url.isEmpty) continue;
+        final opened = await RemoteSessionController.hostChannel
+            .invokeMethod<bool>('openExternalUrl', url) ?? false;
+        if (opened) {
+          _toast('IPA 下载已打开，请通过 SideStore 或 AltStore 更新安装');
+          return;
+        }
+      } catch (_) {}
+    }
+    _toast('云端暂未发布 IPA，请稍后重试');
   }
 
   Future<void> _scanQrAndConnect() async {

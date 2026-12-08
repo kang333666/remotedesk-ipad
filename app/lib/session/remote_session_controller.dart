@@ -151,7 +151,7 @@ class _QueuedUploadItem {
 
 class RemoteSessionController extends ChangeNotifier {
   static const hostChannel = MethodChannel('remotedesk/host');
-  static const String appVersion = '4.2.4';
+  static const String appVersion = '4.2.5';
   static String installedAppVersion = appVersion;
 
   static Future<String> refreshInstalledAppVersion() async {
