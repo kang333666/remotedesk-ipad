@@ -767,18 +767,11 @@ class RemoteDeskAppStore extends ChangeNotifier {
   /// Periodically verifies that the current mobile access code has not been disabled/unbound/deleted,
   /// and refreshes the phone's IP in the cloud Linux kernel `nftables` whitelist.
   Future<bool> verifyMobileAuthorization({
-    String targetHost = '',
     String appVer = '4.2.0',
   }) async {
     final code = _mobileAccessCode.trim().toUpperCase();
     if (code.isEmpty) return false;
-    final ordered = <String>[
-      if (targetHost.trim().isNotEmpty) normalizeServerHost(targetHost),
-      ...knownClusterHosts,
-    ];
-    final seen = <String>{};
-    for (final h in ordered) {
-      if (h.isEmpty || !seen.add(h)) continue;
+    for (final h in knownClusterHosts) {
       final res = await _callMobileAuthEndpoint(
         host: h,
         path: '/api/mobile/heartbeat',
@@ -795,5 +788,24 @@ class RemoteDeskAppStore extends ChangeNotifier {
     }
     // Network temporarily unreachable: keep cached code until next online check
     return true;
+  }
+
+  Future<({bool ok, String error})> authorizeRemoteNode(
+    String host, {
+    required String appVer,
+  }) async {
+    final code = _mobileAccessCode.trim().toUpperCase();
+    if (code.isEmpty) return (ok: false, error: '请先完成手机授权');
+    final result = await _callMobileAuthEndpoint(
+      host: host,
+      path: '/api/mobile/heartbeat',
+      code: code,
+      appVer: appVer,
+    );
+    final error = result.error;
+    if (error.startsWith('REVOKED:')) {
+      return (ok: false, error: error.substring('REVOKED:'.length));
+    }
+    return (ok: result.ok, error: error.startsWith('NET:') ? '无法连接目标节点的授权服务，请重试' : error);
   }
 }

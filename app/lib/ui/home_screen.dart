@@ -189,10 +189,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     return null;
   }
 
-  Future<void> _autoMigratePeerNodeIfAuthenticated(SavedComputer peer, String newHost) async {
-    if (peer.password.trim().isEmpty) return;
+  Future<SavedComputer?> _migratePeerNode(SavedComputer peer, String newHost) async {
+    if (peer.password.trim().isEmpty) return null;
     final authority = RemoteDeskAppStore.parseGateAuthority(newHost);
-    if (authority.isEmpty) return;
+    if (authority.isEmpty) return null;
     final cleanId = peer.id.replaceAll(RegExp(r'[^0-9]'), '');
     final ts = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final proof = RemoteSessionController.computePeerHubProof(
@@ -229,7 +229,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             unawaited(store.registerClusterHosts(hosts));
           }
           if (pubKey.isNotEmpty) {
-            await store.upsertComputer(
+            return await store.upsertComputer(
               id: peer.id,
               password: peer.password,
               name: peer.name,
@@ -241,6 +241,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         }
       }
     } catch (_) {}
+    return null;
   }
 
   Future<_PeerLiveStatus?> _fetchSinglePeerStatus(
@@ -258,12 +259,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     // Multi-Cloud Auto-Discovery (Shanghai / Hangzhou / Beijing 200M):
     // If computer migrated to another cluster server, discover it automatically without re-scanning QR!
-    final fallbacks = store.knownClusterHosts.where((h) => h != primaryHost).toList();
+    final fallbacks = await Future.wait(store.knownClusterHosts
+        .where((h) => h != primaryHost)
+        .map((h) => _fetchSinglePeerStatusOnHost(peer.id, h, timeout: timeout)));
     final primaryVer = primaryRes?.latestVersion ?? '';
-    for (final altHost in fallbacks) {
-      final altRes = await _fetchSinglePeerStatusOnHost(peer.id, altHost, timeout: timeout);
+    for (final altRes in fallbacks) {
       if (altRes != null && altRes.online) {
-        unawaited(_autoMigratePeerNodeIfAuthenticated(peer, altHost));
         if (altRes.latestVersion.isEmpty && primaryVer.isNotEmpty) {
           return _PeerLiveStatus(
             online: altRes.online,
@@ -280,6 +281,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
     }
     return primaryRes;
+  }
+
+  Future<SavedComputer?> _preparePeerRoute(SavedComputer peer, _PeerLiveStatus? latest) async {
+    final savedHost = peer.effectiveServerHost(store.serverHost);
+    final host = latest != null && latest.online && latest.activeServerHost.isNotEmpty
+        ? latest.activeServerHost
+        : savedHost;
+    final auth = await store.authorizeRemoteNode(host, appVer: RemoteSessionController.installedAppVersion);
+    if (!auth.ok) {
+      _toast(auth.error.isEmpty ? '目标节点手机授权失败' : auth.error);
+      return null;
+    }
+    if (host == savedHost) return peer;
+    final migrated = await _migratePeerNode(peer, host);
+    if (migrated == null) _toast('电脑已切换节点，暂时无法读取新节点配置，请重试');
+    return migrated;
   }
 
   Future<void> _refreshAllPeerStatuses() async {
@@ -323,6 +340,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               prev.screenLocked != st.screenLocked ||
               prev.displayOff != st.displayOff ||
               prev.lidClosed != st.lidClosed ||
+              prev.activeServerHost != st.activeServerHost ||
               prev.hubLatestTs != st.hubLatestTs) {
             _peerStatuses[id] = st;
             changed = true;
@@ -368,7 +386,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     final curOff = _peerStatuses[peer.id]?.displayOff == true;
     final nextOff = !curOff;
-    final targetHost = peer.effectiveServerHost(store.serverHost);
+    final routedPeer = await _preparePeerRoute(peer, await _fetchSinglePeerStatus(peer));
+    if (routedPeer == null || !mounted) return;
+    final targetHost = routedPeer.effectiveServerHost(store.serverHost);
     final ok = await RemoteSessionController.sendPeerPowerCommand(
       client: _httpClient,
       serverHost: targetHost,
@@ -411,9 +431,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _openEditPeerDialog(peer);
       return;
     }
-    await store.activateServerForPeer(peer);
+    final routedPeer = await _preparePeerRoute(peer, await _fetchSinglePeerStatus(peer));
+    if (routedPeer == null || !mounted) return;
+    await store.activateServerForPeer(routedPeer);
     if (!mounted) return;
-    final peerHost = peer.effectiveServerHost(store.serverHost);
+    final peerHost = routedPeer.effectiveServerHost(store.serverHost);
     final tempCtl = RemoteSessionController(
       bridge: store.bridge,
       peerId: peer.id,
@@ -639,29 +661,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return;
     }
 
-    // Verify mobile access code & pre-whitelist current 5G/Wi-Fi IP on target computer's cloud server
-    final targetHost = peer.effectiveServerHost(store.serverHost);
-    final authOk = await store.verifyMobileAuthorization(
-      targetHost: targetHost,
-      appVer: RemoteSessionController.installedAppVersion,
-    );
-    if (!authOk) {
-      if (mounted) {
-        _toast(store.mobileAuthError.isNotEmpty ? store.mobileAuthError : '手机授权码已被机主收回或停用');
-      }
-      return;
-    }
-
-    _PeerLiveStatus? latest = _peerStatuses[peer.id];
+    final latest = await _fetchSinglePeerStatus(peer, timeout: const Duration(milliseconds: 1200));
+    if (!mounted) return;
+    if (latest != null) _peerStatuses[peer.id] = latest;
     if (!bypassBusyCheck) {
-      latest = await _fetchSinglePeerStatus(
-            peer,
-            timeout: const Duration(milliseconds: 1200),
-          ) ??
-          latest;
-      if (latest != null) {
-        _peerStatuses[peer.id] = latest;
-      }
       if (latest != null && latest.online && latest.inSession && mounted) {
         final proceed = await showDialog<bool>(
           context: context,
@@ -707,27 +710,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
     }
 
-    // Ensure peer migration & mobile IP firewall whitelisting finish synchronously on the peer's live cloud server!
-    final discoveredHost = (latest != null && latest.online && latest.activeServerHost.isNotEmpty)
-        ? latest.activeServerHost
-        : peer.effectiveServerHost(store.serverHost);
-    if (discoveredHost != peer.effectiveServerHost(store.serverHost)) {
-      await _autoMigratePeerNodeIfAuthenticated(peer, discoveredHost);
-    }
-    final refreshedPeer = store.computers.where((c) => c.id == peer.id).firstOrNull ?? peer;
-    final finalHost = refreshedPeer.effectiveServerHost(store.serverHost);
-    if (finalHost != targetHost) {
-      final migratedAuthOk = await store.verifyMobileAuthorization(
-        targetHost: finalHost,
-        appVer: RemoteSessionController.installedAppVersion,
-      );
-      if (!migratedAuthOk) {
-        if (mounted) {
-          _toast(store.mobileAuthError.isNotEmpty ? store.mobileAuthError : '目标云节点手机授权校验失败');
-        }
-        return;
-      }
-    }
+    final refreshedPeer = await _preparePeerRoute(peer, latest);
+    if (refreshedPeer == null || !mounted) return;
     await store.activateServerForPeer(refreshedPeer);
     await store.upsertComputer(id: refreshedPeer.id, password: refreshedPeer.password, name: refreshedPeer.name);
     if (!mounted) return;

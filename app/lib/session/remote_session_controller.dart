@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
@@ -151,7 +152,7 @@ class _QueuedUploadItem {
 
 class RemoteSessionController extends ChangeNotifier {
   static const hostChannel = MethodChannel('remotedesk/host');
-  static const String appVersion = '4.2.5';
+  static const String appVersion = '4.2.6';
   static String installedAppVersion = appVersion;
 
   static Future<String> refreshInstalledAppVersion() async {
@@ -230,7 +231,6 @@ class RemoteSessionController extends ChangeNotifier {
   bool _peerInfoReceived = false;
   int _sessionEpoch = 0;
   int _lastUrgentKeyframeMs = 0;
-  int _fpsHalfTicks = 0;
   int _firstFrameWaitTicks = 0;
   int _decodeStallHalfTicks = 0;
   int _systemUiDepth = 0;
@@ -284,12 +284,18 @@ class RemoteSessionController extends ChangeNotifier {
   ];
   List<({int width, int height})> supportedResolutions = const [];
   bool isLanDirect = false;
+  bool _isPeerToPeer = false;
+  String get connectionRoute => isLanDirect ? '局域网' : (_isPeerToPeer ? '点对点' : '中继');
   bool vpnBypassActive = false;
   bool deviceHasInternet = true;
   String _activeDialTarget = '';
   bool _lanFallbackUsed = false;
 
   int _framesThisSecond = 0;
+  int _hwFramesThisSecond = 0;
+  final Stopwatch _fpsWindow = Stopwatch()..start();
+  final Stopwatch _videoDeliveryAge = Stopwatch()..start();
+  final Stopwatch _lastVideoRefresh = Stopwatch();
   int _hwWarmupPacketsThisSecond = 0;
   int _lastHwFrames = -1;
   int currentFps = 0;
@@ -667,17 +673,17 @@ class RemoteSessionController extends ChangeNotifier {
     }
 
     _fpsTimer?.cancel();
+    _resetFrameSampling();
     _fpsTimer = Timer.periodic(const Duration(milliseconds: 500), (_) async {
-      if (_disposed || _inFpsTick) return;
+      if (_disposed || _inFpsTick || _inBackground || _reconnecting) return;
       _inFpsTick = true;
+      final epoch = _sessionEpoch;
       try {
-        _fpsHalfTicks++;
-        final isFullSecond = (_fpsHalfTicks % 2) == 0;
-
         var hwDeltaNow = 0;
         if (_surfaceBridge != null) {
           try {
             final hwNow = await hostChannel.invokeMethod<int>('getHwDecodedFrames');
+            if (_disposed || _inBackground || epoch != _sessionEpoch) return;
             if (hwNow != null) {
               if (_lastHwFrames >= 0 && hwNow >= _lastHwFrames) {
                 hwDeltaNow = hwNow - _lastHwFrames;
@@ -687,16 +693,13 @@ class RemoteSessionController extends ChangeNotifier {
                   hwDecodeSummary = 'AMediaCodec GPU零拷贝硬解';
                 }
               }
-              if (isFullSecond || hwDeltaNow > 0) {
-                _lastHwFrames = hwNow;
-              }
+              _lastHwFrames = hwNow;
             }
           } catch (_) {}
         }
 
-        if (hwDeltaNow > _framesThisSecond) {
-          _framesThisSecond = hwDeltaNow;
-        }
+        _hwFramesThisSecond += hwDeltaNow;
+        if (hwDeltaNow > 0) _videoDeliveryAge.reset();
 
         final warmupNow = _hwWarmupPacketsThisSecond;
         _hwWarmupPacketsThisSecond = 0;
@@ -731,11 +734,12 @@ class RemoteSessionController extends ChangeNotifier {
             } else if (warmupNow > 0) {
               _decodeStallHalfTicks++;
               if (_decodeStallHalfTicks == 2) {
-                unawaited(bridge.sessionRefresh(sessionId, currentDisplay));
+                unawaited(refreshVideo());
               } else if (_decodeStallHalfTicks == 6) {
                 unawaited(Future<void>(() async {
+                  if (_disposed || _inBackground || epoch != _sessionEpoch || _reconnecting) return;
                   await _recreateVideoSurface();
-                  if (_disposed || !connected) return;
+                  if (_disposed || !connected || _inBackground || epoch != _sessionEpoch) return;
                   final cur = currentRemoteSize;
                   await bridge.sessionSetSize(
                     sessionId,
@@ -743,12 +747,14 @@ class RemoteSessionController extends ChangeNotifier {
                     cur.width.toInt(),
                     cur.height.toInt(),
                   );
-                  await bridge.sessionRefresh(sessionId, currentDisplay);
+                  await refreshVideo();
                 }));
               } else if (_decodeStallHalfTicks >= 12) {
                 _decodeStallHalfTicks = 0;
                 unawaited(reconnect(reason: '检测到硬件解码停滞，正在秒级自动恢复...', manual: false));
               }
+            } else {
+              _decodeStallHalfTicks = 0;
             }
           }
         } else {
@@ -756,9 +762,13 @@ class RemoteSessionController extends ChangeNotifier {
           _decodeStallHalfTicks = 0;
         }
 
-        if (isFullSecond) {
-          final nextFps = _framesThisSecond;
+        final elapsedUs = _fpsWindow.elapsedMicroseconds;
+        if (elapsedUs >= Duration.microsecondsPerSecond) {
+          final frames = math.max(_framesThisSecond, _hwFramesThisSecond);
+          final nextFps = (frames * Duration.microsecondsPerSecond / elapsedUs).round();
           _framesThisSecond = 0;
+          _hwFramesThisSecond = 0;
+          _fpsWindow.reset();
           if (!_disposed && currentFps != nextFps) {
             currentFps = nextFps;
             notifyListeners();
@@ -1269,6 +1279,7 @@ class RemoteSessionController extends ChangeNotifier {
 
   void _markVideoFrameDelivered({required bool needsCanvasPaint}) {
     _framesThisSecond++;
+    _videoDeliveryAge.reset();
     if (!connected || !hasReceivedVideoFrame) {
       _connectWatchdogTimer?.cancel();
       _autoReconnectAttempts = 0;
@@ -1564,9 +1575,8 @@ class RemoteSessionController extends ChangeNotifier {
         _onUpdateQualityStatus(evt);
       case 'connection_ready':
         final directNow = evt['direct']?.toString() == 'true';
-        if (directNow && !isLanDirect) {
-          isLanDirect = true;
-          unawaited(_applyStreamQualityPlan(refresh: false));
+        if (_isPeerToPeer != directNow) {
+          _isPeerToPeer = directNow;
           notifyListeners();
         }
       case 'msgbox':
@@ -1822,6 +1832,18 @@ class RemoteSessionController extends ChangeNotifier {
     if (changed) {
       notifyListeners();
     }
+    final fps = evt['fps']?.toString() ?? '';
+    if (connected && hasReceivedVideoFrame && fps.startsWith('{') &&
+        _videoDeliveryAge.elapsedMilliseconds >= 1500 &&
+        (!_lastVideoRefresh.isRunning || _lastVideoRefresh.elapsedMilliseconds >= 5000) &&
+        DateTime.now().millisecondsSinceEpoch >= _privacyTransitionGraceUntilMs) {
+      try {
+        final decoded = jsonDecode(fps);
+        if (decoded is Map && (decoded['$currentDisplay'] as num? ?? 0) >= 2) {
+          unawaited(refreshVideo());
+        }
+      } catch (_) {}
+    }
   }
 
   Future<void> _onSwitchDisplay(Map<String, dynamic> evt) async {
@@ -1974,6 +1996,7 @@ class RemoteSessionController extends ChangeNotifier {
     if (_disposed) return;
     final wasInBg = _inBackground;
     _inBackground = false;
+    if (wasInBg) _resetFrameSampling();
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     if (_systemUiDepth > 0 || (nowMs - _lastSystemUiClosedMs) < 1800) {
       await _preparePhysicalNetwork();
@@ -1999,9 +2022,25 @@ class RemoteSessionController extends ChangeNotifier {
       return;
     }
 
-    // Session is still connected: request a fresh keyframe without tearing down active sessions or file transfers!
+    await refreshVideo();
+  }
+
+  void _resetFrameSampling() {
+    _framesThisSecond = 0;
+    _hwFramesThisSecond = 0;
+    _lastHwFrames = -1;
+    _hwWarmupPacketsThisSecond = 0;
+    _fpsWindow.reset();
+    _videoDeliveryAge.reset();
+  }
+
+  Future<void> refreshVideo() async {
+    if (_disposed || _inBackground || _reconnecting || !connected || remoteDisplayOff) return;
+    _lastVideoRefresh
+      ..reset()
+      ..start();
     try {
-      unawaited(bridge.sessionRefresh(sessionId, currentDisplay));
+      await bridge.sessionRefresh(sessionId, currentDisplay);
     } catch (_) {}
   }
 
@@ -2084,6 +2123,8 @@ class RemoteSessionController extends ChangeNotifier {
       _needsReconnectOnResume = false;
       _firstFrameWaitTicks = 0;
       _decodeStallHalfTicks = 0;
+      _isPeerToPeer = false;
+      _resetFrameSampling();
       statusText = reason;
       notifyListeners();
 

@@ -783,7 +783,7 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen>
                         ),
                         GlacierPill(
                           text: [
-                            ctl.isLanDirect ? '直连' : '云端',
+                            ctl.connectionRoute,
                             '${ctl.currentFps} FPS',
                             if (ctl.activeCodecName.isNotEmpty) ctl.activeCodecName,
                             if (ctl.delayText.isNotEmpty) '${ctl.delayText}ms',
@@ -1739,7 +1739,7 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen>
   }
 
   Widget _buildFloatingPill() {
-    final routeTag = ctl.isLanDirect ? '直连·' : '';
+    final routeTag = '${ctl.connectionRoute}·';
     final fpsBadge = ctl.connected
         ? (ctl.activeCodecName.isNotEmpty
             ? '$routeTag${ctl.currentFps}帧·${ctl.activeCodecName}'
@@ -1770,9 +1770,12 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen>
               borderRadius: BorderRadius.circular(999),
               onTap: () {
                 _bumpPillActivity();
-                ctl.releaseAllRemoteInputs();
-                _showToast('正在刷新重建画面与操控通道...');
-                unawaited(ctl.reconnect(reason: '正在刷新画面与操控通道...'));
+                if (ctl.connected) {
+                  _showToast('正在刷新画面...');
+                  unawaited(ctl.refreshVideo());
+                } else {
+                  unawaited(ctl.reconnect(reason: '正在重新连接...'));
+                }
               },
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
