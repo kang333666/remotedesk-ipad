@@ -39,12 +39,8 @@ def main() -> None:
     if verify:
         print(f'Verified {len(required)} FFI entry points in Runner')
         return
-    log = Path(sys.argv[2]).read_text(encoding='utf-8', errors='replace')
-    native = re.findall(r'native-static-libs:\s*([^\n]+)', log)
-    if not native:
-        raise RuntimeError('Rust did not report required native link libraries')
     # Parse and re-quote so Xcode receives framework names and library flags intact.
-    flags = shlex.join(shlex.split(native[-1]))
+    flags = shlex.join(native_link_flags(Path(sys.argv[2]).read_text(encoding='utf-8', errors='replace')))
     force_symbols = ' '.join('-Wl,-u,' + symbol for symbol in required)
     config = app / 'ios/Flutter/RustDesk.generated.xcconfig'
     config.write_text(
@@ -52,6 +48,16 @@ def main() -> None:
         + flags + ' -Wl,-export_dynamic ' + force_symbols + '\n'
         + 'DEAD_CODE_STRIPPING = NO\nSTRIP_INSTALLED_PRODUCT = NO\n', encoding='utf-8')
     print(f'Configured {len(required)} iOS FFI entry points')
+
+
+def native_link_flags(log: str) -> list[str]:
+    # GitHub's Rust cache action enables Cargo color even through tee. Xcode
+    # treats the trailing color reset as part of the last library name.
+    plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', log)
+    matches = re.findall(r'native-static-libs:[^\S\n]*([^\n]+)', plain)
+    if not matches:
+        raise RuntimeError('Rust did not report required native link libraries')
+    return shlex.split(matches[-1])
 
 
 if __name__ == '__main__':

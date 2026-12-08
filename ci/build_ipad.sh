@@ -34,7 +34,7 @@ cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --loc
     --c-output ./flutter/ios/Runner/bridge_generated.h
   "$VCPKG_ROOT/vcpkg" install --triplet arm64-ios --x-install-root="$VCPKG_ROOT/installed"
   CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8 \
-  cargo rustc --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib \
+  cargo rustc --color never --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib \
     -- --print native-static-libs 2>&1 | tee "$repo_root/native-build.log"
 )
 
