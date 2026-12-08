@@ -113,7 +113,7 @@ void main() {
         ctrlPressed: false,
       );
       expect(enterPlan.mode, HardwareKeyMode.legacyVk);
-      expect(enterPlan.vkName, 'VK_ENTER');
+      expect(enterPlan.vkName, 'VK_RETURN');
 
       final cjkPlan = HardwareInputMapper.planKeyEvent(
         usbHidUsage: 0x1100000042,

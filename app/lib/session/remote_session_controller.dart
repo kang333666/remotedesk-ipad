@@ -17,6 +17,7 @@ import '../core/cursor_shape_cache.dart';
 import '../core/hardware_input_mapper.dart';
 import '../core/lan_hint_cipher.dart';
 import '../core/peer_store.dart';
+import '../core/remote_input_queue.dart';
 import '../core/remote_inbox_resolver.dart';
 
 class RemoteDisplayInfo {
@@ -150,7 +151,7 @@ class _QueuedUploadItem {
 
 class RemoteSessionController extends ChangeNotifier {
   static const hostChannel = MethodChannel('remotedesk/host');
-  static const String appVersion = '4.2.3';
+  static const String appVersion = '4.2.4';
   static String installedAppVersion = appVersion;
 
   static Future<String> refreshInstalledAppVersion() async {
@@ -342,8 +343,10 @@ class RemoteSessionController extends ChangeNotifier {
   bool _hwMeta = false;
   bool _touchLeftButtonDown = false;
   final Set<int> _pressedUsbHid16 = <int>{};
+  final Set<String> _pressedLegacyKeys = <String>{};
   bool usingHardwarePointer = false;
   final HardwarePointerTracker _hwPointer = HardwarePointerTracker();
+  final RemoteInputQueue _inputQueue = RemoteInputQueue();
   int _lastHoverSendUs = 0;
   int _lastLocalPointerUs = 0;
   Timer? _trailingHoverTimer;
@@ -2069,6 +2072,7 @@ class RemoteSessionController extends ChangeNotifier {
     }
     try {
       releaseAllRemoteInputs();
+      await flushPendingInputs().timeout(const Duration(milliseconds: 300), onTimeout: () {});
       final reconEpoch = ++_sessionEpoch;
       _connectWatchdogTimer?.cancel();
       _resumeProbeTimer?.cancel();
@@ -2125,72 +2129,74 @@ class RemoteSessionController extends ChangeNotifier {
     );
   }
 
-  /// Dispatches mouse payloads synchronously in exact FIFO order without `await` yields,
-  /// guaranteeing rapid tap-to-click (`MOVE` -> `DOWN` -> `UP`) can NEVER reorder!
+  Future<void> flushPendingInputs() => _inputQueue.idle;
+
+  Future<void> _enqueueRemoteInput(Future<void> Function(UuidValue id) action) {
+    final epoch = _sessionEpoch;
+    final id = sessionId;
+    return _inputQueue.enqueue(() async {
+      if (_disposed || epoch != _sessionEpoch || id != sessionId) return;
+      await action(id);
+    }).catchError((Object error) {
+      debugPrint('Remote input failed: $error');
+    });
+  }
+
   void _sendMousePayloadsSync(
     Iterable<Map<String, String>> payloads, {
     bool allowWhileDisplayOff = false,
   }) {
-    if (remoteDisplayOff && !allowWhileDisplayOff) {
-      return;
-    }
-    for (final p in payloads) {
-      unawaited(bridge.sessionSendMouse(sessionId, _withAllModifiers(p)));
-    }
+    if (remoteDisplayOff && !allowWhileDisplayOff) return;
+    final messages = payloads.map(_withAllModifiers).toList();
+    if (messages.isEmpty) return;
+    unawaited(_enqueueRemoteInput((id) async {
+      for (final message in messages) {
+        await bridge.sessionSendMouse(id, message);
+      }
+    }));
   }
 
-  /// Immediately releases all held remote mouse buttons, USB-HID keys, and modifier keys.
+  /// Snapshot held inputs before enqueueing releases, so a focus change cannot
+  /// leave a queued key-down or mouse-down stuck on the controlled computer.
   void releaseAllRemoteInputs() {
     _trailingHoverTimer?.cancel();
     _trailingHoverTimer = null;
     _pendingTrailingPos = null;
     _capturedScrollCarryX = 0.0;
     _capturedScrollCarryY = 0.0;
-    final releases = _hwPointer.releaseAll(remotePos: cursorPosition);
-    if (releases.isNotEmpty) {
-      _sendMousePayloadsSync(releases, allowWhileDisplayOff: true);
-    }
+    final releases = List<Map<String, String>>.of(_hwPointer.releaseAll(remotePos: cursorPosition));
     if (_touchLeftButtonDown) {
       _touchLeftButtonDown = false;
-      final x = cursorPosition.dx.round().toString();
-      final y = cursorPosition.dy.round().toString();
-      unawaited(bridge.sessionSendMouse(sessionId, {'type': 'up', 'buttons': 'left', 'x': x, 'y': y}));
+      releases.add({'type': 'up', 'buttons': 'left',
+        'x': cursorPosition.dx.round().toString(), 'y': cursorPosition.dy.round().toString()});
     }
     final hadMods = _hwCtrl || _hwAlt || _hwShift || _hwMeta || ctrlLocked || altLocked || shiftLocked || winLocked;
-    _hwCtrl = false;
-    _hwAlt = false;
-    _hwShift = false;
-    _hwMeta = false;
-    ctrlLocked = false;
-    altLocked = false;
-    shiftLocked = false;
-    winLocked = false;
-    if (_pressedUsbHid16.isNotEmpty || hadMods) {
-      final toRelease = <int>{..._pressedUsbHid16};
+    final keys = <int>{..._pressedUsbHid16};
+    final legacyKeys = <String>{..._pressedLegacyKeys};
+    if (hadMods) keys.addAll(const [0x00e0, 0x00e1, 0x00e2, 0x00e3, 0x00e4, 0x00e5, 0x00e6, 0x00e7]);
+    _pressedUsbHid16.clear();
+    _pressedLegacyKeys.clear();
+    _hwCtrl = _hwAlt = _hwShift = _hwMeta = false;
+    ctrlLocked = altLocked = shiftLocked = winLocked = false;
+    if (releases.isEmpty && keys.isEmpty && legacyKeys.isEmpty && !hadMods) return;
+    final lockModes = _buildLockModes();
+    unawaited(_enqueueRemoteInput((id) async {
+      for (final message in releases) {
+        await bridge.sessionSendMouse(id, message);
+      }
+      for (final hid in keys) {
+        await bridge.sessionHandleFlutterKeyEvent(sessionId: id, character: '',
+          usbHid: hid, lockModes: lockModes, downOrUp: false);
+      }
+      for (final name in legacyKeys) {
+        await bridge.sessionInputKey(sessionId: id, name: name, down: false, press: false);
+      }
       if (hadMods) {
-        toRelease.addAll(const [0x00e0, 0x00e1, 0x00e2, 0x00e3, 0x00e4, 0x00e5, 0x00e6, 0x00e7]);
+        for (final name in const ['VK_CONTROL', 'RControl', 'VK_MENU', 'RAlt', 'VK_SHIFT', 'RShift', 'Meta', 'RWin']) {
+          await bridge.sessionInputKey(sessionId: id, name: name, down: false, press: false);
+        }
       }
-      _pressedUsbHid16.clear();
-      for (final hid in toRelease) {
-        unawaited(bridge.sessionHandleFlutterKeyEvent(
-          sessionId: sessionId,
-          character: '',
-          usbHid: hid,
-          lockModes: _buildLockModes(),
-          downOrUp: false,
-        ));
-      }
-    }
-    if (hadMods) {
-      for (final key in const ['VK_CONTROL', 'RControl', 'VK_MENU', 'RAlt', 'VK_SHIFT', 'RShift', 'Meta', 'RWin']) {
-        unawaited(bridge.sessionInputKey(
-          sessionId: sessionId,
-          name: key,
-          down: false,
-          press: false,
-        ));
-      }
-    }
+    }));
   }
 
   // Touch Mouse & Gesture Controls
@@ -2427,6 +2433,14 @@ class RemoteSessionController extends ChangeNotifier {
     }
   }
 
+  bool isRemoteHardwareKeyPressed(KeyEvent event) {
+    final name = HardwareInputMapper.normalizeLegacyKeyName(
+      HardwareInputMapper.physicalKeyMap[event.physicalKey.usbHidUsage] ??
+      HardwareInputMapper.logicalKeyMap[event.logicalKey.keyId] ?? event.logicalKey.keyLabel);
+    return _pressedUsbHid16.contains(event.physicalKey.usbHidUsage & 0xffff) ||
+        _pressedLegacyKeys.contains(name);
+  }
+
   KeyEventResult handleHardwareKeyEvent(KeyEvent e) {
     if (!connected || waitingPassword) {
       return KeyEventResult.ignored;
@@ -2481,40 +2495,41 @@ class RemoteSessionController extends ChangeNotifier {
     return KeyEventResult.handled;
   }
 
-  Future<void> _dispatchHardwareKeyPlan(HardwareKeyPlan plan) async {
-    if (plan.syncClipboardBeforeSend) {
-      await pushClipboardToRemote(force: true);
+  Future<void> _dispatchHardwareKeyPlan(HardwareKeyPlan plan) {
+    final alt = _hwAlt || altLocked;
+    final ctrl = _hwCtrl || ctrlLocked;
+    final shift = _hwShift || shiftLocked;
+    final command = _hwMeta || winLocked;
+    final lockModes = _buildLockModes();
+    if (plan.mode == HardwareKeyMode.usbHidMap) {
+      if (plan.down) {
+        _pressedUsbHid16.add(plan.usbHid16);
+      } else {
+        _pressedUsbHid16.remove(plan.usbHid16);
+      }
+    } else if (plan.mode == HardwareKeyMode.legacyVk) {
+      if (plan.down) {
+        _pressedLegacyKeys.add(plan.vkName);
+      } else {
+        _pressedLegacyKeys.remove(plan.vkName);
+      }
     }
-    switch (plan.mode) {
-      case HardwareKeyMode.usbHidMap:
-        if (plan.down) {
-          _pressedUsbHid16.add(plan.usbHid16);
-        } else {
-          _pressedUsbHid16.remove(plan.usbHid16);
-        }
-        await bridge.sessionHandleFlutterKeyEvent(
-          sessionId: sessionId,
-          character: plan.character,
-          usbHid: plan.usbHid16,
-          lockModes: _buildLockModes(),
-          downOrUp: plan.down,
-        );
-      case HardwareKeyMode.legacyVk:
-        await bridge.sessionInputKey(
-          sessionId: sessionId,
-          name: plan.vkName,
-          down: plan.down,
-          press: plan.press,
-          alt: _hwAlt || altLocked,
-          ctrl: _hwCtrl || ctrlLocked,
-          shift: _hwShift || shiftLocked,
-          command: _hwMeta || winLocked,
-        );
-      case HardwareKeyMode.textCommit:
-        await bridge.sessionInputString(sessionId, plan.character);
-      case HardwareKeyMode.ignore:
-        break;
-    }
+    return _enqueueRemoteInput((id) async {
+      if (plan.syncClipboardBeforeSend) await pushClipboardToRemote(force: true);
+      switch (plan.mode) {
+        case HardwareKeyMode.usbHidMap:
+          await bridge.sessionHandleFlutterKeyEvent(sessionId: id,
+            character: plan.character, usbHid: plan.usbHid16,
+            lockModes: lockModes, downOrUp: plan.down);
+        case HardwareKeyMode.legacyVk:
+          await bridge.sessionInputKey(sessionId: id, name: plan.vkName,
+            down: plan.down, press: plan.press, alt: alt, ctrl: ctrl, shift: shift, command: command);
+        case HardwareKeyMode.textCommit:
+          await bridge.sessionInputString(id, plan.character);
+        case HardwareKeyMode.ignore:
+          break;
+      }
+    });
   }
 
   // Soft Keyboard Controls
@@ -2539,38 +2554,30 @@ class RemoteSessionController extends ChangeNotifier {
     bool? forceShift,
     bool? forceWin,
   }) async {
-    final useCtrl = forceCtrl ?? ctrlLocked;
-    final useAlt = forceAlt ?? altLocked;
-    final useShift = forceShift ?? shiftLocked;
-    final useWin = forceWin ?? winLocked;
-
-    if (useCtrl && vkName == 'VK_V') {
-      await pushClipboardToRemote(force: true);
-    }
-
-    await bridge.sessionInputKey(
-      sessionId: sessionId,
-      name: vkName,
-      down: true,
-      press: true,
-      alt: useAlt,
-      ctrl: useCtrl,
-      shift: useShift,
-      command: useWin,
-    );
-
+    final useCtrl = forceCtrl ?? (ctrlLocked || _hwCtrl);
+    final useAlt = forceAlt ?? (altLocked || _hwAlt);
+    final useShift = forceShift ?? (shiftLocked || _hwShift);
+    final useWin = forceWin ?? (winLocked || _hwMeta);
+    final name = HardwareInputMapper.normalizeLegacyKeyName(vkName);
     if (forceCtrl == null && (ctrlLocked || altLocked || shiftLocked || winLocked)) {
-      ctrlLocked = false;
-      altLocked = false;
-      shiftLocked = false;
-      winLocked = false;
+      ctrlLocked = altLocked = shiftLocked = winLocked = false;
       notifyListeners();
     }
+    await _enqueueRemoteInput((id) async {
+      if (useCtrl && name == 'VK_V') await pushClipboardToRemote(force: true);
+      try {
+        await bridge.sessionInputKey(sessionId: id, name: name, down: true, press: false,
+          alt: useAlt, ctrl: useCtrl, shift: useShift, command: useWin);
+      } finally {
+        await bridge.sessionInputKey(sessionId: id, name: name, down: false, press: false,
+          alt: useAlt, ctrl: useCtrl, shift: useShift, command: useWin);
+      }
+    });
   }
 
   Future<void> sendText(String text) async {
     if (text.isEmpty) return;
-    await bridge.sessionInputString(sessionId, text);
+    await _enqueueRemoteInput((id) => bridge.sessionInputString(id, text));
   }
 
   static String computePeerPowerProof({
@@ -3915,6 +3922,7 @@ class RemoteSessionController extends ChangeNotifier {
     if (_disposed) return;
     if (!_headlessFileOnly) {
       releaseAllRemoteInputs();
+      await flushPendingInputs().timeout(const Duration(milliseconds: 300), onTimeout: () {});
     }
     _disposed = true;
     if (!_headlessFileOnly) {

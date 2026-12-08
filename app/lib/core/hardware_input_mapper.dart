@@ -55,6 +55,12 @@ class HardwareKeyPlan {
 /// Exact RustDesk 1.5.3 USB HID & LogicalKeyboardKey -> Windows/Desktop VK tables
 /// plus external physical mouse/trackpad hover & button state machine.
 class HardwareInputMapper {
+  static String normalizeLegacyKeyName(String name) => name == 'VK_ENTER' ? 'VK_RETURN' : name;
+
+  static const navigationKeys = {
+    'VK_LEFT', 'VK_RIGHT', 'VK_UP', 'VK_DOWN', 'VK_HOME', 'VK_END',
+    'VK_PRIOR', 'VK_NEXT', 'VK_INSERT', 'VK_DELETE', 'VK_RETURN', 'VK_BACK', 'VK_TAB', 'VK_ESCAPE',
+  };
   static const Map<int, String> logicalKeyMap = <int, String>{
     0x00000000020: 'VK_SPACE',
     0x00000000022: 'VK_QUOTE',
@@ -242,8 +248,8 @@ class HardwareInputMapper {
     required bool ctrlPressed,
   }) {
     final isNormalUsbHid = (usbHidUsage >> 20) == 0 && usbHidUsage >= 0x00070004;
-    final vkCandidate =
-        physicalKeyMap[usbHidUsage] ?? logicalKeyMap[logicalKeyId] ?? keyLabel;
+    final vkCandidate = normalizeLegacyKeyName(
+        physicalKeyMap[usbHidUsage] ?? logicalKeyMap[logicalKeyId] ?? keyLabel);
     final isPaste =
         isDown && ctrlPressed && (vkCandidate == 'VK_V' || keyLabel.toUpperCase() == 'V');
 
@@ -264,8 +270,7 @@ class HardwareInputMapper {
     // Upstream RustDesk Android rule: Enter & Backspace use legacy VK for IME reliability;
     // standard physical USB HID keys use sessionHandleFlutterKeyEvent!
     if (isNormalUsbHid &&
-        vkCandidate != 'VK_ENTER' &&
-        vkCandidate != 'VK_BACK' &&
+        !navigationKeys.contains(vkCandidate) &&
         keyLabel != 'Enter' &&
         keyLabel != 'Backspace') {
       return HardwareKeyPlan(
@@ -282,8 +287,8 @@ class HardwareInputMapper {
       return HardwareKeyPlan(
         mode: HardwareKeyMode.legacyVk,
         vkName: vkCandidate,
-        down: isDown && !isRepeat,
-        press: isRepeat,
+        down: isDown,
+        press: false,
         syncClipboardBeforeSend: isPaste,
       );
     }

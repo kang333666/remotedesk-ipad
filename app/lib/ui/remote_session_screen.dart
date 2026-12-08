@@ -1,3 +1,4 @@
+import 'collapsible_session_toolbar.dart';
 import 'dart:async';
 import 'dart:ui' as ui;
 
@@ -163,15 +164,7 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen>
   bool _onGlobalHardwareKeyEvent(KeyEvent event) {
     if (!mounted) return false;
     if (ctl.waitingPassword || _pwFocusNode.hasFocus || _imeFocusNode.hasFocus) {
-      if (event is KeyUpEvent &&
-          (event.physicalKey == PhysicalKeyboardKey.controlLeft ||
-              event.physicalKey == PhysicalKeyboardKey.controlRight ||
-              event.physicalKey == PhysicalKeyboardKey.altLeft ||
-              event.physicalKey == PhysicalKeyboardKey.altRight ||
-              event.physicalKey == PhysicalKeyboardKey.shiftLeft ||
-              event.physicalKey == PhysicalKeyboardKey.shiftRight ||
-              event.physicalKey == PhysicalKeyboardKey.metaLeft ||
-              event.physicalKey == PhysicalKeyboardKey.metaRight)) {
+      if (event is KeyUpEvent && ctl.isRemoteHardwareKeyPressed(event)) {
         ctl.handleHardwareKeyEvent(event);
       }
       return false;
@@ -1767,7 +1760,8 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen>
           ),
         ],
       ),
-      child: SingleChildScrollView(
+      child: CollapsibleSessionToolbar(
+        child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Row(
           mainAxisSize: MainAxisSize.min,
@@ -1906,6 +1900,7 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen>
             ),
           ],
         ),
+      ),
       ),
     );
   }
