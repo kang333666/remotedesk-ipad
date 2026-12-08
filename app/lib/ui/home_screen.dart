@@ -634,14 +634,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (authority.isEmpty) continue;
       try {
         final req = await _httpClient
-            .getUrl(Uri.http(authority, '/api/public/mobile-ota'))
+            .getUrl(Uri.http(authority, '/api/public/apk-ota'))
             .timeout(const Duration(seconds: 3));
         final resp = await req.close().timeout(const Duration(seconds: 3));
         final body = await utf8.decoder.bind(resp).join()
             .timeout(const Duration(seconds: 3));
         if (resp.statusCode != 200) continue;
         final data = jsonDecode(body);
-        final url = data is Map ? data['ipa_download_url']?.toString() ?? '' : '';
+        var url = data is Map ? data['ipa_download_url']?.toString() ?? '' : '';
+        if (url.isEmpty && data is Map) {
+          final version = data['latest_version']?.toString() ?? '';
+          if (RegExp(r'^\d+\.\d+\.\d+$').hasMatch(version) &&
+              RemoteSessionController.isNewerVersion(version, '4.2.4')) {
+            url = 'https://github.com/kang333666/remotedesk-ipad/releases/download/v$version/RemoteDesk.ipa';
+          }
+        }
         if (url.isEmpty) continue;
         final opened = await RemoteSessionController.hostChannel
             .invokeMethod<bool>('openExternalUrl', url) ?? false;
