@@ -152,7 +152,7 @@ class _QueuedUploadItem {
 
 class RemoteSessionController extends ChangeNotifier {
   static const hostChannel = MethodChannel('remotedesk/host');
-  static const String appVersion = '4.2.8';
+  static const String appVersion = '4.2.9';
   static String installedAppVersion = appVersion;
 
   static Future<String> refreshInstalledAppVersion() async {
@@ -200,6 +200,7 @@ class RemoteSessionController extends ChangeNotifier {
   final String mobileClientUid;
   final String mobileDeviceName;
   final Future<void> Function()? ensureServerReady;
+  final Future<bool> Function(String failedHost)? recoverPeerRoute;
   final Future<void> Function(String lanIp)? onLanIpDiscovered;
   final void Function(String message)? onUiNotice;
   final void Function(String reason)? onMobileAuthRevoked;
@@ -226,6 +227,7 @@ class RemoteSessionController extends ChangeNotifier {
   bool _inBackground = false;
   bool _needsReconnectOnResume = false;
   bool _reconnecting = false;
+  String _missingPeerOnNode = '';
   bool _inFpsTick = false;
   bool _pollingLockStatus = false;
   bool _peerInfoReceived = false;
@@ -402,6 +404,7 @@ class RemoteSessionController extends ChangeNotifier {
     this.targetFps = 60,
     this.reverseScroll = false,
     this.ensureServerReady,
+    this.recoverPeerRoute,
     this.onLanIpDiscovered,
     this.onUiNotice,
     this.onMobileAuthRevoked,
@@ -1923,6 +1926,9 @@ class RemoteSessionController extends ChangeNotifier {
         onUiNotice?.call(_translateError(rawErr));
         return;
       }
+      if (rawErr.toLowerCase().contains('id does not exist')) {
+        _missingPeerOnNode = bridge.mainGetOptionSync('custom-rendezvous-server').trim();
+      }
       if (_inBackground) {
         _handleUnexpectedDisconnect(rawErr);
         return;
@@ -1938,6 +1944,9 @@ class RemoteSessionController extends ChangeNotifier {
     bool hasInternet = true,
   }) {
     final lower = raw.toLowerCase();
+    if (lower.contains('id does not exist')) {
+      return '当前节点找不到这台电脑。点击「立即重试」会重新查找电脑所在的节点。';
+    }
     if (lower.contains('offline')) {
       return '电脑当前不在线（请确认电脑端 RemoteDesk 已打开）';
     }
@@ -2148,10 +2157,19 @@ class RemoteSessionController extends ChangeNotifier {
       // Dispose and recreate a brand-new SurfaceTexture + ANativeWindow so wedged BufferQueues recover without closing APK!
       await _recreateVideoSurface();
       await _preparePhysicalNetwork();
+      if (_disposed || reconEpoch != _sessionEpoch) return;
+      final failedHost = _missingPeerOnNode;
+      _missingPeerOnNode = '';
+      final rerouted = failedHost.isNotEmpty && (await recoverPeerRoute?.call(failedHost) ?? false);
+      if (_disposed || reconEpoch != _sessionEpoch) return;
       await ensureServerReady?.call();
       if (_disposed || reconEpoch != _sessionEpoch) return;
 
       final activeServer = bridge.mainGetOptionSync('custom-rendezvous-server').trim();
+      if (rerouted && password.trim().isNotEmpty) {
+        final allowed = await _syncPeerSessionOnce(activeServer, preConnectCheck: true);
+        if (_disposed || reconEpoch != _sessionEpoch || !allowed) return;
+      }
       final nextTarget = await _resolveFastestDialTarget(activeServer);
       if (_disposed || reconEpoch != _sessionEpoch) return;
 

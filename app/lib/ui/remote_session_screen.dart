@@ -18,6 +18,7 @@ class RemoteSessionScreen extends StatefulWidget {
   final String peerId;
   final String initialPassword;
   final String peerTitle;
+  final Future<bool> Function(String failedHost)? recoverPeerRoute;
 
   const RemoteSessionScreen({
     super.key,
@@ -25,6 +26,7 @@ class RemoteSessionScreen extends StatefulWidget {
     required this.peerId,
     required this.initialPassword,
     required this.peerTitle,
+    this.recoverPeerRoute,
   });
 
   @override
@@ -99,6 +101,7 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen>
       targetFps: widget.store.targetFps,
       reverseScroll: widget.store.reverseScroll,
       ensureServerReady: widget.store.syncAllEngineOptions,
+      recoverPeerRoute: widget.recoverPeerRoute,
       onUiNotice: _showToast,
       onMobileAuthRevoked: (reason) {
         unawaited(widget.store.markMobileAccessRevoked(reason));

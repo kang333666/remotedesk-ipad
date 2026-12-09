@@ -279,20 +279,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<_PeerLiveStatus?> _fetchSinglePeerStatus(
     SavedComputer peer, {
     Duration timeout = const Duration(milliseconds: 800),
+    String failedHost = '',
   }) async {
     final primaryHost = peer.effectiveServerHost(store.serverHost);
-    final primaryRes = await _fetchSinglePeerStatusOnHost(
-      peer.id,
-      primaryHost,
-      timeout: timeout,
-    );
+    final failedAuthority = RemoteDeskAppStore.parseGateAuthority(failedHost);
+    final primaryRes = RemoteDeskAppStore.parseGateAuthority(primaryHost) == failedAuthority
+        ? null
+        : await _fetchSinglePeerStatusOnHost(peer.id, primaryHost, timeout: timeout);
     if (primaryRes != null && primaryRes.online) {
       return primaryRes;
     }
     // Multi-Cloud Auto-Discovery (Shanghai / Hangzhou / Beijing 200M):
     // If computer migrated to another cluster server, discover it automatically without re-scanning QR!
     final fallbacks = await Future.wait(store.knownClusterHosts
-        .where((h) => h != primaryHost)
+        .where((h) => h != primaryHost && RemoteDeskAppStore.parseGateAuthority(h) != failedAuthority)
         .map((h) => _fetchSinglePeerStatusOnHost(peer.id, h, timeout: timeout)));
     final primaryVer = primaryRes?.latestVersion ?? '';
     for (final altRes in fallbacks) {
@@ -329,6 +329,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final migrated = await _migratePeerNode(peer, host);
     if (migrated == null) _toast('电脑已切换节点，暂时无法读取新节点配置，请重试');
     return migrated;
+  }
+
+  Future<bool> _recoverPeerRoute(String peerId, String failedHost) async {
+    final peer = store.computers.where((c) => c.id == peerId).firstOrNull;
+    if (peer == null) return false;
+    final latest = await _fetchSinglePeerStatus(
+      peer,
+      timeout: const Duration(milliseconds: 1200),
+      failedHost: failedHost,
+    );
+    if (!mounted || latest?.online != true) return false;
+    final routedPeer = await _preparePeerRoute(peer, latest);
+    if (routedPeer == null || !mounted) return false;
+    await store.activateServerForPeer(routedPeer);
+    return true;
   }
 
   Future<void> _refreshAllPeerStatuses() async {
@@ -754,6 +769,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           peerId: peer.id,
           initialPassword: peer.password,
           peerTitle: peer.name,
+          recoverPeerRoute: (failedHost) => _recoverPeerRoute(peer.id, failedHost),
         ),
       ),
     );

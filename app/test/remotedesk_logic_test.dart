@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remotedesk_viewer/bridge/rustdesk_bridge.dart';
 import 'package:remotedesk_viewer/core/clipboard_codec.dart';
 import 'package:remotedesk_viewer/core/cursor_shape_cache.dart';
 import 'package:remotedesk_viewer/core/hardware_input_mapper.dart';
@@ -12,6 +14,46 @@ import 'package:remotedesk_viewer/core/pairing_parser.dart';
 import 'package:remotedesk_viewer/core/peer_store.dart';
 import 'package:remotedesk_viewer/core/remote_inbox_resolver.dart';
 import 'package:remotedesk_viewer/session/remote_session_controller.dart';
+import 'package:uuid/uuid.dart';
+
+class _SessionRouteBridge implements RustDeskNativeBridge {
+  String host = 'beijing.test';
+  final dialedHosts = <String>[];
+  final events = StreamController<RdUiEvent>.broadcast();
+
+  @override
+  String mainGetOptionSync(String key) => host;
+
+  @override
+  Future<void> mainSetOption(String key, String value) async {}
+
+  @override
+  String mainSupportedHwdecodingsSync() => '{}';
+
+  @override
+  String sessionAddSync({
+    required UuidValue sessionId,
+    required String peerId,
+    required String password,
+    bool isFileTransfer = false,
+    bool forceRelay = false,
+  }) {
+    dialedHosts.add(host);
+    return '';
+  }
+
+  @override
+  Future<void> sessionPeerOption(UuidValue sessionId, String name, String value) async {}
+
+  @override
+  Stream<RdUiEvent> sessionStart(UuidValue sessionId, String peerId) => events.stream;
+
+  @override
+  Future<void> sessionClose(UuidValue sessionId) async {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 void main() {
   group('PairingConfigParser', () {
@@ -424,6 +466,41 @@ void main() {
       expect(entries['enable-hwcodec'], 'Y');
       expect(entries['codec-preference'], 'h265');
       expect(entries['stop-service'], 'Y');
+    });
+
+    testWidgets('retry after a missing peer ID dials the recovered node', (tester) async {
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(RemoteSessionController.hostChannel, (_) async => null);
+      final bridge = _SessionRouteBridge();
+      final failedHosts = <String>[];
+      final controller = RemoteSessionController(
+        bridge: bridge,
+        peerId: '123456789',
+        password: '',
+        trackpadSensitivity: 1,
+        recoverPeerRoute: (failedHost) async {
+          failedHosts.add(failedHost);
+          bridge.host = 'shanghai.test';
+          return true;
+        },
+      );
+      try {
+        await controller.start();
+        bridge.events.add(const RdEventJson(
+          '{"name":"msgbox","type":"error","title":"Connection Error","text":"ID does not exist"}',
+        ));
+        await tester.pump();
+        expect(controller.errorText, contains('当前节点'));
+        await controller.reconnect();
+        await controller.reconnect();
+        expect(failedHosts, ['beijing.test']);
+        expect(bridge.dialedHosts, ['beijing.test', 'shanghai.test', 'shanghai.test']);
+      } finally {
+        await controller.disconnect();
+        controller.dispose();
+        await bridge.events.close();
+        messenger.setMockMethodCallHandler(RemoteSessionController.hostChannel, null);
+      }
     });
 
     test('translates rendezvous TCP connect errors into clear VPN/campus-portal Chinese guidance', () {
