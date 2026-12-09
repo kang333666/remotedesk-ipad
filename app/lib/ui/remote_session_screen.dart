@@ -592,11 +592,11 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen>
     if (turningOff) {
       _showToast(
         ok
-            ? '已远程关闭电脑屏幕（等效短按电源键息屏，网络保持在线，点「亮屏」即可唤醒）'
-            : '已发送息屏指令（若对方电脑仍为旧版请升级 v3.9.2）',
+            ? '已发送息屏指令'
+            : '息屏指令未送达，请确认电脑在线后重试',
       );
     } else {
-      _showToast('已远程唤醒点亮电脑屏幕');
+      _showToast(ok ? '已发送亮屏指令' : '亮屏指令未确认，正在尝试通过当前会话唤醒');
     }
     _ensureCanvasFocus();
   }
@@ -1405,7 +1405,7 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen>
                                     ),
                                     const SizedBox(height: 12),
                                     const Text(
-                                      '电脑已处于电源键待机状态',
+                                      '电脑屏幕待机',
                                       textAlign: TextAlign.center,
                                       style: TextStyle(
                                         color: GlacierColors.ink,
@@ -1415,7 +1415,7 @@ class _RemoteSessionScreenState extends State<RemoteSessionScreen>
                                     ),
                                     const SizedBox(height: 8),
                                     const Text(
-                                      '电脑显示器与华硕键盘背光均已熄灭，已锁定防误触唤醒；Wi-Fi 与远控服务保持 100% 在线待命。',
+                                      '点亮屏幕可以继续操作。退出会结束当前远控会话，保留电脑的息屏设置。',
                                       textAlign: TextAlign.center,
                                       style: TextStyle(
                                         color: GlacierColors.muted,

@@ -223,6 +223,7 @@ class RemoteSessionController extends ChangeNotifier {
   Timer? _dirLoadTimer;
   Timer? _resumeProbeTimer;
   bool _disposed = false;
+  Future<void>? _disconnectFuture;
   bool _headlessFileOnly = false;
   bool _inBackground = false;
   bool _needsReconnectOnResume = false;
@@ -1060,6 +1061,7 @@ class RemoteSessionController extends ChangeNotifier {
     }
 
     await _closeFileSession();
+    if (_disposed) return false;
     final target = _activeDialTarget.isNotEmpty ? _activeDialTarget : peerId;
     final fid = UuidValue.fromByteList(const Uuid().v4obj().toBytes());
     final completer = Completer<bool>();
@@ -2926,6 +2928,11 @@ class RemoteSessionController extends ChangeNotifier {
       mobileUid: mobileClientUid,
     );
 
+    if (turnOff && !ok && !_disposed) {
+      remoteDisplayOff = false;
+      _displayPowerGraceUntilMs = 0;
+      notifyListeners();
+    }
     if (!turnOff && !_disposed) {
       // Also inject immediate pointer nudge + refresh over live session for <50ms instant wake!
       final base = cursorPosition;
@@ -3237,6 +3244,7 @@ class RemoteSessionController extends ChangeNotifier {
       req.add(raw);
       final resp = await req.close().timeout(const Duration(milliseconds: 1600));
       final body = await utf8.decoder.bind(resp).join().timeout(const Duration(milliseconds: 1000));
+      if (_disposed) return false;
       if (resp.statusCode == 403) {
         final parsed = jsonDecode(body);
         final err = (parsed is Map ? parsed['error']?.toString() : null) ?? '访问受限';
@@ -3322,14 +3330,15 @@ class RemoteSessionController extends ChangeNotifier {
 
   Future<void> _notifySessionLeaveQuietly() async {
     if (_headlessFileOnly || password.trim().isEmpty) return;
-    final srv = bridge.mainGetOptionSync('custom-rendezvous-server').trim();
-    final authority = RemoteDeskAppStore.parseGateAuthority(srv);
     final cleanId = peerId.replaceAll(RegExp(r'[^0-9]'), '');
-    if (authority.isEmpty || cleanId.isEmpty) return;
+    if (cleanId.isEmpty) return;
     final ts = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final proof = computePeerHubProof(peerId: cleanId, password: password, tsSec: ts);
     final tmpClient = HttpClient()..connectionTimeout = const Duration(milliseconds: 600);
     try {
+      final srv = bridge.mainGetOptionSync('custom-rendezvous-server').trim();
+      final authority = RemoteDeskAppStore.parseGateAuthority(srv);
+      if (authority.isEmpty) return;
       final uri = Uri.http(authority, '/api/public/peer-session/sync');
       final req = await tmpClient.postUrl(uri).timeout(const Duration(milliseconds: 600));
       req.headers.contentType = ContentType.json;
@@ -3977,7 +3986,9 @@ class RemoteSessionController extends ChangeNotifier {
     }
   }
 
-  Future<void> disconnect() async {
+  Future<void> disconnect() => _disconnectFuture ??= _disconnect();
+
+  Future<void> _disconnect() async {
     if (_disposed) return;
     if (!_headlessFileOnly) {
       releaseAllRemoteInputs();
@@ -3995,7 +4006,6 @@ class RemoteSessionController extends ChangeNotifier {
     _peerStatusTimer?.cancel();
     _sessionSyncTimer?.cancel();
     _hubPollTimer?.cancel();
-    unawaited(_notifySessionLeaveQuietly());
     _gateHttpClient.close(force: true);
 
     for (final p in _stagedUploadCleanup.values) {
@@ -4035,6 +4045,7 @@ class RemoteSessionController extends ChangeNotifier {
         onTimeout: () {},
       );
     } catch (_) {}
+    await _notifySessionLeaveQuietly();
     try {
       if (texId != null) {
         await hostChannel.invokeMethod('disposeVideoSurface', texId);

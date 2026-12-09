@@ -462,7 +462,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           );
         });
       }
-      _toast(nextOff ? '已远程关闭「${peer.name}」屏幕（保持在线待命）' : '已远程点亮「${peer.name}」屏幕');
+      _toast(nextOff ? '已向「${peer.name}」发送息屏指令' : '已向「${peer.name}」发送亮屏指令');
     } else {
       _toast('发送失败：请确认电脑在线且已升级至 v3.9.2');
     }
@@ -774,6 +774,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       ),
     );
     if (mounted) {
+      setState(() => _peerStatuses.remove(peer.id));
       unawaited(_refreshAllPeerStatuses());
     }
   }
