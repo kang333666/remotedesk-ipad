@@ -241,7 +241,9 @@ class RemoteSessionController extends ChangeNotifier {
   int _autoReconnectAttempts = 0;
   bool _decodingFallbackFrame = false;
   bool _fileSessionConnected = false;
-  bool _startingFileSession = false;
+  Future<bool>? _fileSessionStartFuture;
+  Future<void>? _fileSessionCloseFuture;
+  int _fileSessionGeneration = 0;
   Completer<bool>? _fileReadyCompleter;
   bool hwZeroCopyActive = false;
   bool usingDartImageFallback = false;
@@ -1019,24 +1021,33 @@ class RemoteSessionController extends ChangeNotifier {
     );
   }
 
-  Future<void> _closeFileSession() async {
+  Future<void> _closeFileSession({bool cancelOpening = true}) {
+    if (cancelOpening) {
+      _fileSessionGeneration++;
+      _fileSessionStartFuture = null;
+    }
+    return _fileSessionCloseFuture ??= _closeFileSessionNow().whenComplete(() {
+      _fileSessionCloseFuture = null;
+    });
+  }
+
+  Future<void> _closeFileSessionNow() async {
     _dirLoadTimer?.cancel();
     _dirLoadTimer = null;
     final fsub = _fileSub;
     _fileSub = null;
-    if (fsub != null) {
-      try {
-        await fsub.cancel().timeout(const Duration(milliseconds: 1200), onTimeout: () {});
-      } catch (_) {}
-    }
     final oldFid = _fileSessionId;
     _fileSessionId = null;
     _fileSessionConnected = false;
-    _startingFileSession = false;
     final pending = _fileReadyCompleter;
     _fileReadyCompleter = null;
     if (pending != null && !pending.isCompleted) {
       pending.complete(false);
+    }
+    if (fsub != null) {
+      try {
+        await fsub.cancel().timeout(const Duration(milliseconds: 1200), onTimeout: () {});
+      } catch (_) {}
     }
     if (oldFid != null) {
       try {
@@ -1048,57 +1059,60 @@ class RemoteSessionController extends ChangeNotifier {
     }
   }
 
-  Future<bool> _ensureFileSessionReady() async {
-    if (_disposed) return false;
+  Future<bool> _ensureFileSessionReady() {
+    if (_disposed) return Future.value(false);
     if (_fileSessionConnected && _fileSessionId != null) {
-      return true;
+      return Future.value(true);
     }
-    if (_startingFileSession && _fileReadyCompleter != null) {
-      return _fileReadyCompleter!.future.timeout(
+    return _fileSessionStartFuture ??= _startFileSession(
+      _sessionEpoch, _fileSessionGeneration,
+    );
+  }
+
+  Future<bool> _startFileSession(int epoch, int generation) async {
+    try {
+      await _closeFileSession(cancelOpening: false);
+      if (_disposed || epoch != _sessionEpoch || generation != _fileSessionGeneration) {
+        return false;
+      }
+      final target = _activeDialTarget.isNotEmpty ? _activeDialTarget : peerId;
+      final fid = UuidValue.fromByteList(const Uuid().v4obj().toBytes());
+      final completer = Completer<bool>();
+      _fileSessionId = fid;
+      _fileReadyCompleter = completer;
+
+      final err = bridge.sessionAddSync(
+        sessionId: fid,
+        peerId: target,
+        password: password,
+        isFileTransfer: true,
+        forceRelay: false,
+      );
+      if (err.isNotEmpty) {
+        if (!completer.isCompleted) completer.complete(false);
+        return false;
+      }
+
+      _fileSub = bridge.sessionStart(fid, target).listen(
+        (event) {
+          if (_fileSessionId == fid) _onFileUiEvent(event);
+        },
+        onError: (_) {
+          if (_fileSessionId != fid) return;
+          _fileSessionConnected = false;
+          if (!completer.isCompleted) completer.complete(false);
+        },
+      );
+
+      final ok = await completer.future.timeout(
         const Duration(seconds: 8),
         onTimeout: () => false,
       );
+      return ok && !_disposed && epoch == _sessionEpoch &&
+          generation == _fileSessionGeneration && _fileSessionId == fid;
+    } finally {
+      if (generation == _fileSessionGeneration) _fileSessionStartFuture = null;
     }
-
-    await _closeFileSession();
-    if (_disposed) return false;
-    final target = _activeDialTarget.isNotEmpty ? _activeDialTarget : peerId;
-    final fid = UuidValue.fromByteList(const Uuid().v4obj().toBytes());
-    final completer = Completer<bool>();
-    _fileSessionId = fid;
-    _startingFileSession = true;
-    _fileReadyCompleter = completer;
-
-    final err = bridge.sessionAddSync(
-      sessionId: fid,
-      peerId: target,
-      password: password,
-      isFileTransfer: true,
-      forceRelay: false,
-    );
-    if (err.isNotEmpty) {
-      _startingFileSession = false;
-      if (!completer.isCompleted) completer.complete(false);
-      return false;
-    }
-
-    _fileSub = bridge.sessionStart(fid, target).listen(
-      _onFileUiEvent,
-      onError: (_) {
-        _fileSessionConnected = false;
-        _startingFileSession = false;
-        if (!completer.isCompleted) completer.complete(false);
-      },
-    );
-
-    final ok = await completer.future.timeout(
-      const Duration(seconds: 8),
-      onTimeout: () => false,
-    );
-    if (!ok) {
-      _startingFileSession = false;
-    }
-    return ok;
   }
 
   void _onFileUiEvent(RdUiEvent event) {
@@ -1120,7 +1134,6 @@ class RemoteSessionController extends ChangeNotifier {
     if (_disposed || _fileSessionId != fid) return;
     if (rawJson == 'close') {
       _fileSessionConnected = false;
-      _startingFileSession = false;
       final pending = _fileReadyCompleter;
       if (pending != null && !pending.isCompleted) {
         pending.complete(false);
@@ -1138,7 +1151,6 @@ class RemoteSessionController extends ChangeNotifier {
     switch (name) {
       case 'peer_info':
         _fileSessionConnected = true;
-        _startingFileSession = false;
         final pending = _fileReadyCompleter;
         if (pending != null && !pending.isCompleted) {
           pending.complete(true);
@@ -1154,7 +1166,6 @@ class RemoteSessionController extends ChangeNotifier {
           unawaited(bridge.sessionLogin(fid, password));
         } else if (type.contains('error')) {
           _fileSessionConnected = false;
-          _startingFileSession = false;
           final pending = _fileReadyCompleter;
           if (pending != null && !pending.isCompleted) {
             pending.complete(false);
