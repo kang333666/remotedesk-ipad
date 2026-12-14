@@ -1,0 +1,21 @@
+RemoteDesk iPad / iPhone 安装与免续签指南
+
+1. 下载安装包（国内 200M 云节点高速直连，无需开启代理）：
+   在电脑端 RemoteDesk 点击「Android / iPad 下载 -> iPad / iPhone · IPA」，用 iPad 相机扫码下载 RemoteDesk.ipa 到系统「文件 -> 下载项」。
+
+2. 无付费开发者账号安装方案（按你的 iPadOS 系统版本选择）：
+   - 【方案 A：永久免续签】iPadOS 14.0 – 16.6.1 或 17.0：
+     使用 TrollStore（巨魔商店）直接导入 RemoteDesk.ipa 安装，一次安装永久有效，终身无需 7 天续签。
+   - 【方案 B：脱离电脑本机自动续签】iPadOS 17.0.1+ / 18+：
+     首次在电脑用 SideStore（搭配 StosVPN / WireGuard 本地回环）安装后，在 iPad 的 SideStore 内导入 RemoteDesk.ipa（也可配合 LiveContainer 免占额外 App ID 数量）。开启 SideStore 后台刷新后，iPad 连 Wi-Fi 即可在本机自动完成免费 Apple ID 续签，后续更新升级无需再连接电脑。
+
+3. 首次打开配置：
+   允许「本地网络」与「相机」权限 -> 输入机主发放的 RDM- 开头平板专属授权码 -> 扫描电脑端配对二维码即可 60 帧直连。
+
+4. 核心特性（v4.3.0）：
+   - VideoToolbox 硬件解码 + IOSurface/Metal 双缓冲零拷贝纹理渲染，低发热高帧率。
+   - 完整支持触控板 / 直触 / 蓝牙鼠标 / 妙控键盘（含方向键与打字防误触保护）。
+   - 支持双向文件/文件夹收发、锁屏远程唤醒解锁、电源息屏待机自动唤醒与物理隐私黑屏。
+
+开源引擎依赖：
+https://github.com/rustdesk/rustdesk/tree/1.5.3 (AGPL-3.0)
