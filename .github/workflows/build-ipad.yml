@@ -1,0 +1,99 @@
+name: Build RemoteDesk for iPad
+run-name: ${{ inputs.request_id || format('iPad {0}', github.sha) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Build request identifier
+        required: false
+        type: string
+  push:
+    branches: [main]
+    paths: ['app/**', 'ci/**', '.github/workflows/build-ipad.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipad-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  unsigned-ipa:
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/.vcpkg-binary-cache,readwrite'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Install Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: '3.24.5'
+          channel: stable
+          cache: true
+      - name: Analyze and test shared client
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+      - name: Check out RustDesk 1.5.3 engine
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: '1.5.3'
+          submodules: recursive
+          path: engine
+          persist-credentials: false
+      - name: Install native prerequisites
+        run: brew install nasm yasm
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: '1.75.0'
+          targets: aarch64-apple-ios
+          components: rustfmt
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          workspaces: engine
+          key: ipad-engine-1.5.3
+          cache-on-failure: true
+      - name: Cache native dependency binaries
+        id: native-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .vcpkg-binary-cache
+          key: ipad-native-v3-9e593bb-xcode16.4-${{ runner.arch }}
+          restore-keys: |
+            ipad-native-v2-9e593bb-X64-a2e33de73179c46ba6ccf9430ec073a36b89872e977f1fb20361d99eaffd4458
+      - name: Set up vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgGitCommitId: '9e593bb18ea69cc5095e012465dcd675a822ed0d'
+          doNotCache: true
+      - name: Build engine and unsigned IPA
+        env:
+          RD_BOOTSTRAP_HOSTS: ${{ secrets.RD_BOOTSTRAP_HOSTS }}
+        run: bash ci/build_ipad.sh
+      - name: Save completed native dependencies
+        if: '!cancelled() && steps.native-cache.outputs.cache-hit != ''true'''
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .vcpkg-binary-cache
+          key: ${{ steps.native-cache.outputs.cache-primary-key }}
+      - name: Upload IPA and checksums
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: RemoteDesk-iPad-unsigned
+          path: |
+            output/*.ipa
+            output/SHA256SUMS.txt
+            output/INSTALL.txt
+          if-no-files-found: error
+          retention-days: 3
