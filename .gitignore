@@ -1,0 +1,13 @@
+engine/
+output/
+.vcpkg-binary-cache/
+*.log
+app/.dart_tool/
+app/build/
+app/.flutter-plugins*
+app/ios/Pods/
+app/ios/.symlinks/
+app/ios/Native/
+app/ios/Flutter/Generated.xcconfig
+app/ios/Flutter/RustDesk.generated.xcconfig
+app/ios/Flutter/flutter_export_environment.sh
